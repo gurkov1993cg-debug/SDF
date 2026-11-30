@@ -70,7 +70,7 @@ public final class ProphecyLauncher extends Activity {
         l.setGravity(Gravity.CENTER_HORIZONTAL);
         l.setBackgroundColor(Color.rgb(20,25,31));
         TextView title=new TextView(this);
-        title.setText("SILVETON  /  PROPHECY");
+        title.setText("SILVETON MOSS");
         title.setTextSize(25); title.setTextColor(Color.WHITE);
         l.addView(title);
         TextView desc=new TextView(this);
@@ -91,7 +91,7 @@ public final class ProphecyLauncher extends Activity {
         start.setOnClickListener(v -> launchEngine());
         l.addView(start,new LinearLayout.LayoutParams(-1,-2));
         TextView info=new TextView(this);
-        info.setText("TEST BUILD: original LCD and MIDI channel 1 test controls. Not the finished MOSS editor. USB MIDI devices are detected automatically; CC2, CC11 and aftertouch input are ignored. Portamento is visible and edits the original firmware. ROMs are imported only once. Other original patch settings are unchanged.");
+        info.setText("Original Prophecy engine. Import ROM 1.7 once, then the integrated player opens automatically. All controls use firmware readback. CC2, CC11 and aftertouch input are ignored.");
         info.setTextSize(14); info.setTextColor(0xffc7d2df); l.addView(info);
         setContentView(l); refresh(null);
         if(ready()) launchEngine();

@@ -1,4 +1,4 @@
-name: SILVETON Prophecy Android test APK
+name: SILVETON MOSS Prophecy 0.6.0 APK
 on:
   push:
     branches: [prophecy-android-test]
@@ -50,17 +50,60 @@ jobs:
           set -euo pipefail
           sdkmanager "ndk;$NDK_VERSION" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: Generate upstream clean-room test ROMs
-        run: python3 upstream/scripts/build_ci_probe_roms.py "$RUNNER_TEMP/probe-roms" --receipt "$RUNNER_TEMP/probe-rom-receipt.json"
-      - name: Cross-compile SDL3 for Android ARM64
+      - name: Checkout matching SDL3 source
+        run: git clone --depth 1 --branch release-3.4.0 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
+      - name: Verify MIDI protocol and original parameter inventory
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch release-3.4.0 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
+          mkdir -p "$RUNNER_TEMP/protocol-classes"
+          javac -d "$RUNNER_TEMP/protocol-classes" .github/prophecy_test/FirmwareProtocol.java .github/prophecy_test/FirmwareProtocolTest.java
+          java -cp "$RUNNER_TEMP/protocol-classes" org.mamedev.mame.FirmwareProtocolTest upstream/src/editor/deep_editor_manifest.tsv
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror .github/prophecy_test/test_portamento.cpp -o "$RUNNER_TEMP/test-portamento"
+          "$RUNNER_TEMP/test-portamento"
+      - name: Prepare unified Android player and editor
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=upstream/extern/mame/android-project/app
+          SRC=.github/prophecy_test
+          JAVA="$APP/src/main/java"
+          rm -rf "$JAVA/org/libsdl/app"
+          mkdir -p "$JAVA/org/libsdl" "$JAVA/org/mamedev/mame"
+          cp -a "$RUNNER_TEMP/SDL/android-project/app/src/main/java/org/libsdl/app" "$JAVA/org/libsdl/"
+          cp "$SRC/ProphecyLauncher.java" "$SRC/MAME.java" "$SRC/FirmwareProtocol.java" "$JAVA/org/mamedev/mame/"
+          cp "$SRC/AndroidManifest.xml" "$APP/src/main/AndroidManifest.xml"
+          cp "$SRC/app.build.gradle" "$APP/build.gradle"
+          mkdir -p "$APP/src/main/assets/licenses"
+          cp upstream/src/editor/deep_editor_manifest.tsv "$APP/src/main/assets/"
+          cp upstream/extern/mame/COPYING "$APP/src/main/assets/licenses/MAME-COPYING"
+          cp "$RUNNER_TEMP/SDL/LICENSE.txt" "$APP/src/main/assets/licenses/SDL-LICENSE.txt"
+          cp upstream/THIRD_PARTY_NOTICES.md "$APP/src/main/assets/licenses/Profligacy-THIRD-PARTY-NOTICES.md"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+      - name: Compile Java before expensive DSP work
+        run: gradle -p upstream/extern/mame/android-project --stacktrace :app:compileReleaseJavaWithJavac
+      - name: Restore exact native engine (independent of Java editor)
+        uses: actions/cache/restore@v4
+        id: native-cache
+        with:
+          path: .native-cache
+          key: prophecy-native-arm64-v3-9883dc8-eb19791-sdl340-ndk272-${{ hashFiles('.github/prophecy_test/native-midi.inc', '.github/prophecy_test/silveton_portamento_protocol.h') }}
+      - name: Generate upstream clean-room test ROMs
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        run: python3 upstream/scripts/build_ci_probe_roms.py "$RUNNER_TEMP/probe-roms" --receipt "$RUNNER_TEMP/probe-rom-receipt.json"
+      - name: Cross-compile SDL3 for Android ARM64
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix" -DCMAKE_INSTALL_LIBDIR=lib -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF
-          cmake --build "$RUNNER_TEMP/sdl-build" --parallel 2 --target install
+          cmake --build "$RUNNER_TEMP/sdl-build" --parallel "$(nproc)" --target install
           PKG_CONFIG_LIBDIR="$RUNNER_TEMP/sdl-prefix/lib/pkgconfig" pkg-config --modversion sdl3
       - name: Enable bundled AsmJit for Android ARM64 DSP
+        if: steps.native-cache.outputs.cache-hit != 'true'
         working-directory: upstream/extern/mame
         shell: bash
         run: |
@@ -74,25 +117,22 @@ jobs:
           assert s.count(old) == 1, "Unexpected pinned upstream AsmJit condition"
           p.write_text(s.replace(old, new))
           PY
-      - name: Verify native Portamento dump parser
-        shell: bash
-        run: |
-          set -euo pipefail
-          g++ -std=c++17 -O2 -Wall -Wextra -Werror .github/prophecy_test/test_portamento.cpp -o "$RUNNER_TEMP/test-portamento"
-          "$RUNNER_TEMP/test-portamento"
       - name: Add Android MIDI bridge to actual Prophecy machine
+        if: steps.native-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           cp .github/prophecy_test/silveton_portamento_protocol.h upstream/extern/mame/src/mame/korg/
           cat .github/prophecy_test/native-midi.inc >> upstream/extern/mame/src/mame/korg/korgprophecy.cpp
       - name: Compile actual Prophecy machine and TMS57002 DSP for Android ARM64
+        if: steps.native-cache.outputs.cache-hit != 'true'
         working-directory: upstream/extern/mame
         shell: bash
         run: |
           set -euo pipefail
-          make -j2 android-arm64 REGENIE=1 PRECOMPILE=0 SUBTARGET=propmin SOURCES=src/mame/korg/korgprophecy.cpp OSD=sdl3 TARGETOS=android PLATFORM=arm64 USE_LIBSDL=1 SDL_INSTALL_ROOT="$RUNNER_TEMP/sdl-prefix" NO_OPENGL=1 NO_USE_MIDI=1 NO_USE_PORTAUDIO=1 NO_X11=1 NO_USE_XINPUT=1 USE_QTDEBUG=0 IGNORE_GIT=1 NOWERROR=1 PYTHON_EXECUTABLE="$(command -v python3)"
+          make -j"$(nproc)" android-arm64 REGENIE=1 PRECOMPILE=0 SUBTARGET=propmin SOURCES=src/mame/korg/korgprophecy.cpp OSD=sdl3 TARGETOS=android PLATFORM=arm64 USE_LIBSDL=1 SDL_INSTALL_ROOT="$RUNNER_TEMP/sdl-prefix" NO_OPENGL=1 NO_USE_MIDI=1 NO_USE_PORTAUDIO=1 NO_X11=1 NO_USE_XINPUT=1 USE_QTDEBUG=0 IGNORE_GIT=1 NOWERROR=1 PYTHON_EXECUTABLE="$(command -v python3)"
       - name: Verify native DSP objects and machine code
+        if: steps.native-cache.outputs.cache-hit != 'true'
         working-directory: upstream/extern/mame
         shell: bash
         run: |
@@ -109,38 +149,48 @@ jobs:
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h android-project/app/src/main/libs/arm64-v8a/libmain.so | tee -a "$RUNNER_TEMP/receipt/arm64-elf.txt"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h android-project/app/src/main/libs/arm64-v8a/libmain.so | grep -q AArch64
           printf 'Profligacy %s\nMAME %s\nNative Android ARM64 compilation and linking verified; real-ROM boot, MIDI and audio timing still require device tests.\n' "$PROPHECY_SHA" "$MAME_SHA" > "$RUNNER_TEMP/receipt/status.txt"
-      - name: Prepare Android app with exact SDL Java version
+      - name: Stage native libraries and receipts for reuse
+        if: steps.native-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          APP=upstream/extern/mame/android-project/app
-          SRC=.github/prophecy_test
-          JAVA="$APP/src/main/java"
-          rm -rf "$JAVA/org/libsdl/app"
-          mkdir -p "$JAVA/org/libsdl" "$JAVA/org/mamedev/mame"
-          cp -a "$RUNNER_TEMP/SDL/android-project/app/src/main/java/org/libsdl/app" "$JAVA/org/libsdl/"
-          cp "$SRC/ProphecyLauncher.java" "$SRC/MAME.java" "$JAVA/org/mamedev/mame/"
-          cp "$SRC/AndroidManifest.xml" "$APP/src/main/AndroidManifest.xml"
-          cp "$SRC/app.build.gradle" "$APP/build.gradle"
-          LIBS="$APP/src/main/libs/arm64-v8a"
-          cp -L "$RUNNER_TEMP/sdl-prefix/lib/libSDL3.so" "$LIBS/libSDL3.so"
-          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p .native-cache/libs .native-cache/receipt
+          cp upstream/extern/mame/android-project/app/src/main/libs/arm64-v8a/libmain.so .native-cache/libs/
+          cp -L "$RUNNER_TEMP/sdl-prefix/lib/libSDL3.so" .native-cache/libs/libSDL3.so
+          cp -a "$RUNNER_TEMP/receipt/." .native-cache/receipt/
+          BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CXX_SHARED="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
-          if "$NDK_BIN/llvm-readelf" -d "$LIBS/libmain.so" | grep -q 'libc++_shared.so'; then cp "$CXX_SHARED" "$LIBS/"; fi
-          if "$NDK_BIN/llvm-readelf" -d "$LIBS/libSDL3.so" | grep -q 'libc++_shared.so'; then cp "$CXX_SHARED" "$LIBS/"; fi
-          "$NDK_BIN/llvm-nm" -D --defined-only "$LIBS/libmain.so" > "$RUNNER_TEMP/receipt/jni-symbols.txt"
-          for symbol in Java_org_mamedev_mame_MAME_nativeInitMidi Java_org_mamedev_mame_MAME_nativePushMidi Java_org_mamedev_mame_MAME_nativeMidiDrops Java_org_mamedev_mame_MAME_nativePortamentoSnapshot SDL_main; do
-            grep -q " $symbol$" "$RUNNER_TEMP/receipt/jni-symbols.txt"
+          for so in .native-cache/libs/libmain.so .native-cache/libs/libSDL3.so; do
+            "$BIN/llvm-readelf" -d "$so" > "$RUNNER_TEMP/needed.txt"
+            if grep -Fq 'libc++_shared.so' "$RUNNER_TEMP/needed.txt"; then cp "$CXX_SHARED" .native-cache/libs/; fi
           done
-          mkdir -p "$APP/src/main/assets/licenses"
-          cp upstream/extern/mame/COPYING "$APP/src/main/assets/licenses/MAME-COPYING"
-          cp "$RUNNER_TEMP/SDL/LICENSE.txt" "$APP/src/main/assets/licenses/SDL-LICENSE.txt"
-          cp upstream/THIRD_PARTY_NOTICES.md "$APP/src/main/assets/licenses/Profligacy-THIRD-PARTY-NOTICES.md"
-      - uses: gradle/actions/setup-gradle@v4
+          "$BIN/llvm-nm" -D --defined-only .native-cache/libs/libmain.so > .native-cache/receipt/jni-symbols.txt
+          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse; do
+            grep -q " Java_org_mamedev_mame_MAME_$sym$" .native-cache/receipt/jni-symbols.txt
+          done
+          grep -q ' SDL_main$' .native-cache/receipt/jni-symbols.txt
+          (cd .native-cache && sha256sum libs/*.so > SHA256.txt)
+      - name: Save reusable native engine immediately
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
-          gradle-version: '8.9'
-      - name: Compile signed Android Release APK
-        run: gradle -p upstream/extern/mame/android-project --no-daemon --stacktrace :app:assembleRelease
+          path: .native-cache
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+      - name: Verify and package cached or newly built native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd .native-cache && sha256sum -c SHA256.txt)
+          LIBS=upstream/extern/mame/android-project/app/src/main/libs/arm64-v8a
+          mkdir -p "$LIBS"
+          cp .native-cache/libs/*.so "$LIBS/"
+          mkdir -p "$RUNNER_TEMP/receipt"
+          cp -a .native-cache/receipt/. "$RUNNER_TEMP/receipt/"
+          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse; do
+            grep -q " Java_org_mamedev_mame_MAME_$sym$" "$RUNNER_TEMP/receipt/jni-symbols.txt"
+          done
+      - name: Compile signed unified APK
+        run: gradle -p upstream/extern/mame/android-project --stacktrace :app:assembleRelease
       - name: Verify the actual APK
         shell: bash
         run: |
@@ -149,16 +199,16 @@ jobs:
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           mkdir -p dist
           test -s "$APK"
-          cp "$APK" dist/SILVETON-PROPHECY-0.1.0-test.apk
+          cp "$APK" dist/SILVETON-MOSS-0.6.0.apk
           "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
           "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
-          grep -F "package: name='com.silveton.prophecy.test' versionCode='1' versionName='0.1.0-test'" dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss.prophecy' versionCode='6' versionName='0.6.0'" dist/APK-info.txt
           unzip -Z1 "$APK" > dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libmain.so' dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libSDL3.so' dist/APK-entries.txt
           if grep -Ei '(^|/)(ic12_v17\.bin|ic22_v17\.bin|korgprop\.zip)$' dist/APK-entries.txt; then echo 'ERROR: firmware must not be embedded'; exit 1; fi
           cp "$RUNNER_TEMP/receipt/arm64-elf.txt" dist/
-          (cd dist && sha256sum SILVETON-PROPHECY-0.1.0-test.apk > SHA256.txt)
+          (cd dist && sha256sum SILVETON-MOSS-0.6.0.apk > SHA256.txt)
       - name: Package exact corresponding open-source inputs and build recipe
         shell: bash
         run: |
@@ -171,12 +221,12 @@ jobs:
           cp -a .github/prophecy_test "$P/recipe/"
           cp .github/workflows/prophecy-android-test.yml "$P/recipe/"
           printf 'Profligacy %s\nMAME %s\nSDL %s\nBuild recipe SDF %s\nNo original firmware included.\n' "$PROPHECY_SHA" "$MAME_SHA" "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" "$GITHUB_SHA" > "$P/source-refs.txt"
-          tar -czf dist/SILVETON-PROPHECY-0.1.0-corresponding-source.tar.gz -C "$P" .
+          tar -czf dist/SILVETON-MOSS-0.6.0-corresponding-source.tar.gz -C "$P" .
       - uses: actions/upload-artifact@v4
         with:
-          name: SILVETON-PROPHECY-0.1.0-APK
+          name: SILVETON-MOSS-0.6.0-APK
           path: |
-            dist/SILVETON-PROPHECY-0.1.0-test.apk
+            dist/SILVETON-MOSS-0.6.0.apk
             dist/SHA256.txt
             dist/APK-info.txt
             dist/arm64-elf.txt
@@ -187,5 +237,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="silveton-prophecy-0.1.0-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" dist/SILVETON-PROPHECY-0.1.0-test.apk dist/SHA256.txt dist/SILVETON-PROPHECY-0.1.0-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON Prophecy 0.1.0 Android test' --prerelease --notes 'Native ARM64 Prophecy emulator test, separate application ID. Original ROM files must be imported locally by the user; no Korg ROMs are included. Uses the original emulated LCD and basic MIDI controls, not the finished MOSS editor. CC2, CC11 and aftertouch messages are filtered at input. Portamento ON/OFF, Time 0–99, Normal/Fingered and velocity control are edited through original SysEx with firmware readback. Other patch settings remain unchanged. ROM import is one-time, followed by automatic engine launch. Build and signature checks are not proof of device playback or real-time performance. Signed with a CI test key. Corresponding open-source inputs and build recipe included.'
+          TAG="silveton-moss-0.6.0-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.6.0.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.0-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.0 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. ROM import is one-time; no proprietary ROM files are distributed. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'

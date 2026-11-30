@@ -4,11 +4,11 @@ android {
     namespace "org.mamedev.mame"
     compileSdkVersion 35
     defaultConfig {
-        applicationId "com.silveton.prophecy.test"
+        applicationId "com.silveton.moss.prophecy"
         minSdkVersion 24
         targetSdkVersion 35
-        versionCode 1
-        versionName "0.1.0-test"
+        versionCode 6
+        versionName "0.6.0"
         ndk { abiFilters "arm64-v8a" }
     }
     compileOptions {
