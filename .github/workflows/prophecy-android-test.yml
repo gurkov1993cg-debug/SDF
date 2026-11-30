@@ -74,10 +74,17 @@ jobs:
           assert s.count(old) == 1, "Unexpected pinned upstream AsmJit condition"
           p.write_text(s.replace(old, new))
           PY
+      - name: Verify native Portamento dump parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror .github/prophecy_test/test_portamento.cpp -o "$RUNNER_TEMP/test-portamento"
+          "$RUNNER_TEMP/test-portamento"
       - name: Add Android MIDI bridge to actual Prophecy machine
         shell: bash
         run: |
           set -euo pipefail
+          cp .github/prophecy_test/silveton_portamento_protocol.h upstream/extern/mame/src/mame/korg/
           cat .github/prophecy_test/native-midi.inc >> upstream/extern/mame/src/mame/korg/korgprophecy.cpp
       - name: Compile actual Prophecy machine and TMS57002 DSP for Android ARM64
         working-directory: upstream/extern/mame
@@ -122,7 +129,7 @@ jobs:
           if "$NDK_BIN/llvm-readelf" -d "$LIBS/libmain.so" | grep -q 'libc++_shared.so'; then cp "$CXX_SHARED" "$LIBS/"; fi
           if "$NDK_BIN/llvm-readelf" -d "$LIBS/libSDL3.so" | grep -q 'libc++_shared.so'; then cp "$CXX_SHARED" "$LIBS/"; fi
           "$NDK_BIN/llvm-nm" -D --defined-only "$LIBS/libmain.so" > "$RUNNER_TEMP/receipt/jni-symbols.txt"
-          for symbol in Java_org_mamedev_mame_MAME_nativeInitMidi Java_org_mamedev_mame_MAME_nativePushMidi Java_org_mamedev_mame_MAME_nativeMidiDrops SDL_main; do
+          for symbol in Java_org_mamedev_mame_MAME_nativeInitMidi Java_org_mamedev_mame_MAME_nativePushMidi Java_org_mamedev_mame_MAME_nativeMidiDrops Java_org_mamedev_mame_MAME_nativePortamentoSnapshot SDL_main; do
             grep -q " $symbol$" "$RUNNER_TEMP/receipt/jni-symbols.txt"
           done
           mkdir -p "$APP/src/main/assets/licenses"
@@ -181,4 +188,4 @@ jobs:
         run: |
           set -euo pipefail
           TAG="silveton-prophecy-0.1.0-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" dist/SILVETON-PROPHECY-0.1.0-test.apk dist/SHA256.txt dist/SILVETON-PROPHECY-0.1.0-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON Prophecy 0.1.0 Android test' --prerelease --notes 'Native ARM64 Prophecy emulator test, separate application ID. Original ROM files must be imported locally by the user; no Korg ROMs are included. Uses the original emulated LCD and basic MIDI controls, not the finished MOSS editor. CC2, CC11 and aftertouch messages are filtered at input. Original firmware patch settings remain unchanged. Build and signature checks are not proof of device playback or real-time performance. Signed with a CI test key. Corresponding open-source inputs and build recipe included.'
+          gh release create "$TAG" dist/SILVETON-PROPHECY-0.1.0-test.apk dist/SHA256.txt dist/SILVETON-PROPHECY-0.1.0-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON Prophecy 0.1.0 Android test' --prerelease --notes 'Native ARM64 Prophecy emulator test, separate application ID. Original ROM files must be imported locally by the user; no Korg ROMs are included. Uses the original emulated LCD and basic MIDI controls, not the finished MOSS editor. CC2, CC11 and aftertouch messages are filtered at input. Portamento ON/OFF, Time 0–99, Normal/Fingered and velocity control are edited through original SysEx with firmware readback. Other patch settings remain unchanged. ROM import is one-time, followed by automatic engine launch. Build and signature checks are not proof of device playback or real-time performance. Signed with a CI test key. Corresponding open-source inputs and build recipe included.'

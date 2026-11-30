@@ -15,6 +15,16 @@ public final class MAME extends SDLActivity {
     private static native void nativeInitMidi();
     private static native boolean nativePushMidi(byte[] bytes,int off,int len);
     private static native int nativeMidiDrops();
+    private static native long nativePortamentoSnapshot();
+    // Program group 1 parameter IDs verified in the pinned Prophecy editor manifest.
+    private static final int PORTA_MODE=173, PORTA_TIME=174, PORTA_VEL=175, PORTA_SW=640;
+    private final java.util.concurrent.atomic.AtomicInteger portaEpoch=new java.util.concurrent.atomic.AtomicInteger();
+    private Button portaSwitch, portaTime, portaMode, portaVelocity, portaRead;
+    private TextView portaStatus;
+    private int portaOn, portaFingered, portaTimeValue, portaVelocityValue, portaKnownEpoch=-1;
+    private int portaRequestEpoch=-1, portaAttempts=0;
+    private boolean portaStarted=false, portaWaiting=false, portaQueued=false;
+    private long portaReadAfter=0, portaDeadline=0, portaRequestGeneration=0;
     private volatile boolean bridgeReady=false;
     private MidiManager manager;
     private MidiDevice device;
@@ -24,11 +34,104 @@ public final class MAME extends SDLActivity {
     private TextView midiStatus, programStatus;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private String connection="MIDI: waiting";
-    private synchronized void send(int... msg) {
-        if(!bridgeReady) return;
+    private synchronized boolean send(int... msg) {
+        if(!bridgeReady || msg.length==0) return false;
         byte[] b=new byte[msg.length];
         for(int i=0;i<msg.length;i++) b[i]=(byte)msg[i];
-        nativePushMidi(b,0,b.length);
+        boolean ok=nativePushMidi(b,0,b.length);
+        if(ok && (msg[0]==0xc0 || (msg.length==3 && msg[0]==0xb0 &&
+                (msg[1]==5 || msg[1]==65 || msg[1]==84)))) {
+            int epoch=portaEpoch.incrementAndGet();
+            handler.post(()->{if(!destroyed && epoch==portaEpoch.get()) queuePortaRead(850);});
+        }
+        return ok;
+    }
+    private synchronized void selectProgram(int p) {
+        if(!bridgeReady) return;
+        byte[] b={(byte)0xb0,0,0,(byte)0xb0,32,(byte)(p/64),(byte)0xc0,(byte)(p%64)};
+        if(!nativePushMidi(b,0,b.length)) return;
+        program=p;
+        programStatus.setText(String.format(java.util.Locale.US,"Program requested: %s%02d (MIDI ch 1)",p<64?"A":"B",p%64));
+        portaEpoch.incrementAndGet();
+        queuePortaRead(850);
+    }
+    private void updatePortaUI() {
+        if(portaSwitch==null) return;
+        boolean known=bridgeReady && portaKnownEpoch==portaEpoch.get();
+        portaSwitch.setText(known ? (portaOn==1?"PORTA ON":"PORTA OFF") : "PORTA --");
+        portaTime.setText(known ? "TIME "+portaTimeValue : "TIME --");
+        portaMode.setText(known ? (portaFingered==1?"FINGERED":"NORMAL") : "MODE --");
+        portaVelocity.setText(known ? "VEL "+portaVelocityValue : "VEL --");
+        for(Button b:new Button[]{portaSwitch,portaTime,portaMode,portaVelocity}) b.setEnabled(known);
+        portaRead.setEnabled(bridgeReady && !portaWaiting && !portaQueued);
+        if(known) portaStatus.setText("PORTAMENTO | confirmed by original firmware");
+        else if(portaWaiting||portaQueued) portaStatus.setText("PORTAMENTO | reading original firmware...");
+        else portaStatus.setText("PORTAMENTO | no confirmed reply; use READ (MIDI ch 1 / SysEx)");
+    }
+    private void queuePortaRead(long delay) {
+        portaKnownEpoch=-1;
+        portaQueued=true; portaAttempts=0;
+        portaReadAfter=SystemClock.elapsedRealtime()+delay;
+        updatePortaUI();
+    }
+    private void pollPortamento() {
+        if(!bridgeReady || destroyed)return;
+        long now=SystemClock.elapsedRealtime();
+        if(!portaStarted){portaStarted=true; queuePortaRead(2000);}
+        if(portaWaiting) {
+            long s=nativePortamentoSnapshot();
+            if((s>>>32)!=portaRequestGeneration) {
+                portaWaiting=false;
+                if(portaRequestEpoch==portaEpoch.get() && !portaQueued) {
+                    portaOn=(int)(s&255); portaFingered=(int)((s>>>8)&255);
+                    portaTimeValue=(int)((s>>>16)&255); portaVelocityValue=(int)((s>>>24)&255)-99;
+                    portaKnownEpoch=portaRequestEpoch;
+                }
+                updatePortaUI();
+            } else if(now>=portaDeadline) {
+                portaWaiting=false;
+                // Do not mistake an old reply for a new program. Require a deliberate READ.
+                portaQueued=false; portaKnownEpoch=-1;
+                updatePortaUI();
+            }
+        }
+        if(portaQueued && !portaWaiting && now>=portaReadAfter) {
+            portaRequestGeneration=nativePortamentoSnapshot()>>>32;
+            portaRequestEpoch=portaEpoch.get();
+            portaAttempts++;
+            if(send(0xf0,0x42,0x30,0x41,0x10,0x00,0xf7)) {
+                portaWaiting=true; portaQueued=false; portaDeadline=now+12000;
+            } else if(portaAttempts>=3) {
+                portaQueued=false;
+            } else portaReadAfter=now+500;
+            updatePortaUI();
+        }
+    }
+    private synchronized void editPorta(int parameter,int value,int epoch) {
+        if(!bridgeReady || portaKnownEpoch!=epoch || portaEpoch.get()!=epoch) return;
+        // Exact Korg PARAMETER CHANGE wire format, signed 14-bit value.
+        if(send(0xf0,0x42,0x30,0x41,0x41,1,parameter&127,(parameter>>7)&127,
+                value&127,(value>>7)&127,0xf7)) {
+            portaEpoch.incrementAndGet();
+            queuePortaRead(450);
+        }
+    }
+    private void portaNumber(String title,int param,int low,int high,int initial) {
+        final int epoch=portaKnownEpoch;
+        if(epoch!=portaEpoch.get() || !bridgeReady)return;
+        LinearLayout box=new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL); box.setPadding(24,16,24,16);
+        TextView value=new TextView(this); value.setTextSize(22);
+        value.setText(Integer.toString(initial)); box.addView(value);
+        SeekBar bar=new SeekBar(this); bar.setMax(high-low); bar.setProgress(initial-low); box.addView(bar);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onProgressChanged(SeekBar s,int progress,boolean user){value.setText(Integer.toString(progress+low));}
+            @Override public void onStartTrackingTouch(SeekBar s){}
+            @Override public void onStopTrackingTouch(SeekBar s){}
+        });
+        new android.app.AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setNegativeButton("CANCEL",null)
+            .setPositiveButton("APPLY",(dialog,which)->editPorta(param,bar.getProgress()+low,epoch)).show();
     }
     // Complete channel messages only; running status is preserved.
     // CC2, CC11 and poly/channel pressure are deliberately not forwarded.
@@ -116,7 +219,8 @@ public final class MAME extends SDLActivity {
         @Override public void run() {
             if(destroyed)return;
             midiStatus.setText(connection+(bridgeReady?" | queue drops: "+nativeMidiDrops():" | booting"));
-            handler.postDelayed(this,500);
+            pollPortamento();
+            handler.postDelayed(this,250);
         }
     };
     @Override protected String[] getArguments() {
@@ -145,15 +249,15 @@ public final class MAME extends SDLActivity {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(0xee14191f);
         midiStatus=new TextView(this); midiStatus.setTextColor(Color.WHITE); panel.addView(midiStatus);
-        programStatus=new TextView(this); programStatus.setText("MIDI program: 0 (channel 1)"); programStatus.setTextColor(Color.WHITE);
+        programStatus=new TextView(this); programStatus.setText("Program: firmware startup (MIDI ch 1)"); programStatus.setTextColor(Color.WHITE);
         panel.addView(programStatus);
         LinearLayout buttons=new LinearLayout(this);
         addButton(buttons,"OK",()->{
             onNativeKeyDown(KeyEvent.KEYCODE_ENTER);
             handler.postDelayed(()->onNativeKeyUp(KeyEvent.KEYCODE_ENTER),90);
         });
-        addButton(buttons,"PROG -",()->{program=(program+127)%128; send(0xc0,program); programStatus.setText("MIDI program: "+program+" (channel 1)");});
-        addButton(buttons,"PROG +",()->{program=(program+1)%128; send(0xc0,program); programStatus.setText("MIDI program: "+program+" (channel 1)");});
+        addButton(buttons,"PROG -",()->selectProgram((program+127)%128));
+        addButton(buttons,"PROG +",()->selectProgram((program+1)%128));
         Button note=addButton(buttons,"HOLD C4",()->{});
         note.setOnTouchListener((v,e)->{
             if(e.getActionMasked()==MotionEvent.ACTION_DOWN)send(0x90,60,100);
@@ -162,6 +266,16 @@ public final class MAME extends SDLActivity {
         });
         addButton(buttons,"PANIC",()->{for(int ch=0;ch<16;ch++){send(0xb0|ch,64,0);send(0xb0|ch,123,0);}});
         panel.addView(buttons);
+        portaStatus=new TextView(this); portaStatus.setTextColor(0xffc7d2df);
+        panel.addView(portaStatus);
+        LinearLayout portaRow=new LinearLayout(this);
+        portaSwitch=addButton(portaRow,"PORTA --",()->editPorta(PORTA_SW,1-portaOn,portaKnownEpoch));
+        portaTime=addButton(portaRow,"TIME --",()->portaNumber("Portamento Time (0–99)",PORTA_TIME,0,99,portaTimeValue));
+        portaMode=addButton(portaRow,"MODE --",()->editPorta(PORTA_MODE,1-portaFingered,portaKnownEpoch));
+        portaVelocity=addButton(portaRow,"VEL --",()->portaNumber("Portamento Velocity (-99 to +99)",PORTA_VEL,-99,99,portaVelocityValue));
+        portaRead=addButton(portaRow,"READ",()->{portaEpoch.incrementAndGet(); queuePortaRead(0);});
+        panel.addView(portaRow);
+        updatePortaUI();
         RelativeLayout.LayoutParams params=new RelativeLayout.LayoutParams(-1,-2);
         params.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
         mLayout.addView(panel,params);

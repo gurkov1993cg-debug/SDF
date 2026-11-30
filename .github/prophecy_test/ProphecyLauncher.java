@@ -23,6 +23,13 @@ public final class ProphecyLauncher extends Activity {
     private TextView status;
     private Button start, pick;
     private boolean importing;
+    private boolean launched;
+    private void launchEngine() {
+        if(launched || !ready()) return;
+        launched=true;
+        startActivity(new Intent(this,MAME.class));
+        finish();
+    }
     private File romDir() { return new File(getFilesDir(), "roms/korgprop"); }
 
     private static String hash(byte[] bytes) throws Exception {
@@ -81,12 +88,13 @@ public final class ProphecyLauncher extends Activity {
         });
         l.addView(pick,new LinearLayout.LayoutParams(-1,-2));
         start=new Button(this); start.setText("START ORIGINAL ENGINE");
-        start.setOnClickListener(v -> { if(ready()) startActivity(new Intent(this,MAME.class)); });
+        start.setOnClickListener(v -> launchEngine());
         l.addView(start,new LinearLayout.LayoutParams(-1,-2));
         TextView info=new TextView(this);
-        info.setText("TEST BUILD: original LCD and MIDI channel 1 test controls. Not the finished MOSS editor. USB MIDI devices are detected automatically; CC2, CC11 and aftertouch input are ignored. Original patch settings are unchanged.");
+        info.setText("TEST BUILD: original LCD and MIDI channel 1 test controls. Not the finished MOSS editor. USB MIDI devices are detected automatically; CC2, CC11 and aftertouch input are ignored. Portamento is visible and edits the original firmware. ROMs are imported only once. Other original patch settings are unchanged.");
         info.setTextSize(14); info.setTextColor(0xffc7d2df); l.addView(info);
         setContentView(l); refresh(null);
+        if(ready()) launchEngine();
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
@@ -132,7 +140,7 @@ public final class ProphecyLauncher extends Activity {
                 resultText=ready() ? "Both files match the original SHA-1 values." : "ROM verification failed.";
             } catch(Exception e) { resultText="Import failed: "+e.getMessage(); }
             final String message=resultText;
-            runOnUiThread(() -> { importing=false; refresh(message); });
+            runOnUiThread(() -> { if(isFinishing() || isDestroyed()) return; importing=false; refresh(message); if(ready()) launchEngine(); });
         },"rom-import").start();
     }
 }
