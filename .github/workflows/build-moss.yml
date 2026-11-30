@@ -3,7 +3,8 @@ on:
   push:
     branches: [moss-0.2.0-build]
     paths:
-      - 'SILVETON-MOSS-0.2.0-SOURCE.zip'
+      - 'SILVETON-MOSS-0.2.0-SOURCE-1.zip'
+      - '.github/workflows/build-moss.yml'
 permissions:
   contents: read
 concurrency:
@@ -22,11 +23,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo 'dfbc178c52ffc5e9d026947ffbdd1aad970506503fdaff4cf40ddb0a49092ff6  SILVETON-MOSS-0.2.0-SOURCE.zip' | sha256sum -c -
+          echo 'dfbc178c52ffc5e9d026947ffbdd1aad970506503fdaff4cf40ddb0a49092ff6  SILVETON-MOSS-0.2.0-SOURCE-1.zip' | sha256sum -c -
           python3 - <<'PY'
           from pathlib import Path, PurePosixPath
           from zipfile import ZipFile
-          with ZipFile('SILVETON-MOSS-0.2.0-SOURCE.zip') as archive:
+          with ZipFile('SILVETON-MOSS-0.2.0-SOURCE-1.zip') as archive:
               for entry in archive.namelist():
                   p = PurePosixPath(entry)
                   if p.is_absolute() or '..' in p.parts or '\\' in entry:
