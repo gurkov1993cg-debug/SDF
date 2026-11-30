@@ -1,0 +1,83 @@
+name: Prophecy native Android ARM64 feasibility
+on:
+  push:
+    branches: [prophecy-arm64-probe]
+    paths:
+      - '.github/workflows/prophecy-arm64-probe.yml'
+permissions:
+  contents: read
+concurrency:
+  group: prophecy-arm64-probe
+  cancel-in-progress: true
+jobs:
+  native-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROPHECY_SHA: '9883dc808cee3b2c3aa7971950276260f74dd976'
+      MAME_SHA: 'eb19791d0286f5de5492ac0303b776af475e2e29'
+      NDK_VERSION: '27.2.12479018'
+    steps:
+      - name: Checkout pinned upstream source (no Korg firmware)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/joelanders/profligacy.git
+          git -C upstream fetch --depth 1 origin "$PROPHECY_SHA"
+          git -C upstream checkout --detach FETCH_HEAD
+          git -C upstream submodule update --init --depth 1 extern/mame
+          test "$(git -C upstream rev-parse HEAD)" = "$PROPHECY_SHA"
+          test "$(git -C upstream/extern/mame rev-parse HEAD)" = "$MAME_SHA"
+          test -f upstream/extern/mame/src/mame/korg/korgprophecy.cpp
+          test -f upstream/extern/mame/src/devices/cpu/tms57002/jit/tms57002_jit.cpp
+      - name: Host build prerequisites
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends build-essential pkg-config python3 python3-numpy ninja-build cmake
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Generate upstream clean-room test ROMs
+        run: python3 upstream/scripts/build_ci_probe_roms.py "$RUNNER_TEMP/probe-roms" --receipt "$RUNNER_TEMP/probe-rom-receipt.json"
+      - name: Cross-compile SDL3 for Android ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch release-3.4.0 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/SDL"
+          cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix" -DCMAKE_INSTALL_LIBDIR=lib -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF
+          cmake --build "$RUNNER_TEMP/sdl-build" --parallel 2 --target install
+          PKG_CONFIG_LIBDIR="$RUNNER_TEMP/sdl-prefix/lib/pkgconfig" pkg-config --modversion sdl3
+      - name: Compile actual Prophecy machine and TMS57002 DSP for Android ARM64
+        working-directory: upstream/extern/mame
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j2 android-arm64 REGENIE=1 PRECOMPILE=0 SUBTARGET=propmin SOURCES=src/mame/korg/korgprophecy.cpp OSD=sdl3 TARGETOS=android PLATFORM=arm64 USE_LIBSDL=1 SDL_INSTALL_ROOT="$RUNNER_TEMP/sdl-prefix" NO_OPENGL=1 NO_USE_MIDI=1 NO_USE_PORTAUDIO=1 NO_X11=1 NO_USE_XINPUT=1 USE_QTDEBUG=0 IGNORE_GIT=1 NOWERROR=1 PYTHON_EXECUTABLE="$(command -v python3)"
+      - name: Verify native DSP objects and machine code
+        working-directory: upstream/extern/mame
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/receipt"
+          cp "$RUNNER_TEMP/probe-rom-receipt.json" "$RUNNER_TEMP/receipt/"
+          for object in tms57002.o tms57002_jit.o korgprophecy.o; do
+            p="$(find build/android/obj/arm64 -type f -name "$object" -size +0c -print -quit)"
+            test -n "$p"
+            "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$p" | tee -a "$RUNNER_TEMP/receipt/arm64-elf.txt"
+            "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$p" | grep -q AArch64
+          done
+          printf 'Profligacy %s\nMAME %s\nAndroid ARM64 compile only; no real ROM boot, audio, APK, or device timing verified.\n' "$PROPHECY_SHA" "$MAME_SHA" > "$RUNNER_TEMP/receipt/status.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prophecy-arm64-compile-receipt
+          path: ${{ runner.temp }}/receipt/
+          if-no-files-found: error
