@@ -56,6 +56,20 @@ jobs:
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-prefix" -DCMAKE_INSTALL_LIBDIR=lib -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TESTS=OFF -DSDL_TEST_LIBRARY=OFF
           cmake --build "$RUNNER_TEMP/sdl-build" --parallel 2 --target install
           PKG_CONFIG_LIBDIR="$RUNNER_TEMP/sdl-prefix/lib/pkgconfig" pkg-config --modversion sdl3
+      - name: Enable bundled AsmJit for Android ARM64 DSP
+        working-directory: upstream/extern/mame
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("scripts/src/3rdparty.lua")
+          s = p.read_text()
+          old = 'if (not _OPTIONS["FORCE_DRC_C_BACKEND"]) and ((_OPTIONS["PLATFORM"] == "x86") or (_OPTIONS["PLATFORM"] == "arm64")) then\nproject "asmjit"'
+          new = 'if ((not _OPTIONS["FORCE_DRC_C_BACKEND"]) or (_OPTIONS["targetos"] == "android" and _OPTIONS["PLATFORM"] == "arm64")) and ((_OPTIONS["PLATFORM"] == "x86") or (_OPTIONS["PLATFORM"] == "arm64")) then\nproject "asmjit"'
+          assert s.count(old) == 1, "Unexpected pinned upstream AsmJit condition"
+          p.write_text(s.replace(old, new))
+          PY
       - name: Compile actual Prophecy machine and TMS57002 DSP for Android ARM64
         working-directory: upstream/extern/mame
         shell: bash
@@ -75,6 +89,9 @@ jobs:
             "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$p" | tee -a "$RUNNER_TEMP/receipt/arm64-elf.txt"
             "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$p" | grep -q AArch64
           done
+          test -s android-project/app/src/main/libs/arm64-v8a/libmain.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h android-project/app/src/main/libs/arm64-v8a/libmain.so | tee -a "$RUNNER_TEMP/receipt/arm64-elf.txt"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h android-project/app/src/main/libs/arm64-v8a/libmain.so | grep -q AArch64
           printf 'Profligacy %s\nMAME %s\nAndroid ARM64 compile only; no real ROM boot, audio, APK, or device timing verified.\n' "$PROPHECY_SHA" "$MAME_SHA" > "$RUNNER_TEMP/receipt/status.txt"
       - uses: actions/upload-artifact@v4
         with:
