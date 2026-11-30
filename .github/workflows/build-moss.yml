@@ -1,20 +1,21 @@
-name: SILVETON MOSS 0.4.0 APK
+name: SILVETON MOSS 0.5.0 APK
 on:
   push:
-    branches: [moss-0.4.0-build]
+    branches: [moss-0.5.0-build]
     paths:
       - 'SILVETON-MOSS-0.2.0-SOURCE-1.zip'
       - '.github/moss-0.3.0.patch.b64'
       - '.github/moss040/**'
+      - '.github/moss050/**'
       - '.github/workflows/build-moss.yml'
 permissions:
   contents: read
 concurrency:
-  group: silveton-moss-040
+  group: silveton-moss-050
   cancel-in-progress: true
 jobs:
   android:
-    if: github.ref == 'refs/heads/moss-0.4.0-build'
+    if: github.ref == 'refs/heads/moss-0.5.0-build'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     permissions:
@@ -55,6 +56,13 @@ jobs:
           cat .github/moss040/patch.{1,2,3,4}.b64 | base64 -d | xz -d > "$RUNNER_TEMP/moss-040.patch"
           echo '9d213659782d93702fc67d41956c88fac6ce5042eb7041b5cbdfd8565c6aada3  '"$RUNNER_TEMP/moss-040.patch" | sha256sum -c -
           patch --batch --forward -p1 -d _moss_source/SILVETON-MOSS-0.2.0 < "$RUNNER_TEMP/moss-040.patch"
+      - name: Apply exact 0.5.0 keyboard articulation and DSP patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat .github/moss050/patch.{1,2,3}.b64 | base64 -d | xz -d > "$RUNNER_TEMP/moss-050.patch"
+          echo 'd2700daea456abaab410ffb3fee8eab96c8f94c3eb6b0cc24939eaad45ec3a60  '"$RUNNER_TEMP/moss-050.patch" | sha256sum -c -
+          patch --batch --forward -p1 -d _moss_source/SILVETON-MOSS-0.2.0 < "$RUNNER_TEMP/moss-050.patch"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -78,15 +86,15 @@ jobs:
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           test -s "$APK"
           mkdir -p dist
-          cp "$APK" dist/SILVETON-MOSS-0.4.0.apk
-          "$TOOLS/apksigner" verify --verbose --print-certs dist/SILVETON-MOSS-0.4.0.apk
+          cp "$APK" dist/SILVETON-MOSS-0.5.0.apk
+          "$TOOLS/apksigner" verify --verbose --print-certs dist/SILVETON-MOSS-0.5.0.apk
           "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
-          grep -F "package: name='com.silveton.moss' versionCode='4' versionName='0.4.0'" dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss' versionCode='5' versionName='0.5.0'" dist/APK-info.txt
           unzip -Z1 "$APK" | grep -Fx 'lib/arm64-v8a/libsilveton_sampler.so' > dist/native-libs.txt
-          (cd dist && sha256sum SILVETON-MOSS-0.4.0.apk > SHA256.txt)
+          (cd dist && sha256sum SILVETON-MOSS-0.5.0.apk > SHA256.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: SILVETON-MOSS-0.4.0-APK
+          name: SILVETON-MOSS-0.5.0-APK
           path: dist/
           if-no-files-found: error
       - name: Publish standalone test APK
@@ -95,5 +103,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="silveton-moss-0.4.0-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" dist/SILVETON-MOSS-0.4.0.apk dist/SHA256.txt --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.4.0 test APK' --prerelease --notes 'Standalone ARM64 optimized native Release, signed with a temporary test key. Clean factory programs with neutral envelopes and modulation; EXB-MOSS-style LCD editor. Original MOSS feature parity remains incomplete. Signature and package verified by CI. Real tablet testing still required.'
+          TAG="silveton-moss-0.5.0-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.5.0.apk dist/SHA256.txt --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.5.0 test APK' --prerelease --notes 'Standalone ARM64 optimized native Release, signed with a temporary test key. Factory CC2/CC11/aftertouch disabled, rapid pitch-locked wind excitation and primed string resonators; existing LCD editor preserved. Approximate DSP models; tablet and timbre verification still required. Signature and package verified by CI. Real tablet testing still required.'
