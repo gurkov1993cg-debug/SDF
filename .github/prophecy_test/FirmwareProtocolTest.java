@@ -12,9 +12,18 @@ public final class FirmwareProtocolTest {
         if((select[0]&255)!=0xb3||select[5]!=1||(select[6]&255)!=0xc3||select[7]!=63)throw new AssertionError("Bank select");
         if(args.length!=1)throw new AssertionError("Manifest path");
         java.util.List<FirmwareProtocol.Param> all=FirmwareProtocol.loadManifest(new java.io.FileInputStream(args[0]));
-        for(int id:new int[]{173,174,175,640,154,26,27,320,322,326}){
+        for(int id:new int[]{173,174,175,640,154,26,27,320,322,325,326}){
             if(!all.stream().anyMatch(x->x.group==1&&x.id==id))throw new AssertionError("Missing param "+id);
         }
+        for(int id:new int[]{173,174,175,640}){
+            FirmwareProtocol.Param param=all.stream().filter(x->x.group==1&&x.id==id).findFirst().orElseThrow();
+            byte[] dump=new byte[FirmwareProtocol.PROGRAM_SIZE];
+            dump[156]=(byte)(128|73);dump[157]=(byte)-42;dump[530]=1;
+            int expected=id==173?1:id==174?73:id==175?-42:1;
+            if(!java.util.Objects.equals(param.read(dump),expected))throw new AssertionError("Portamento readback "+id);
+        }
+        if(all.stream().filter(x->x.group==0).count()!=13)throw new AssertionError("Missing tuning controls");
+        if(all.stream().noneMatch(x->x.slot==1)||all.stream().noneMatch(x->x.slot==2))throw new AssertionError("Missing oscillator controls");
         System.out.println("Firmware protocol + manifest checks PASS: "+all.size()+" rows");
     }
 }

@@ -76,7 +76,16 @@ final class FirmwareProtocol {
         List<String[]> rows=new ArrayList<>();
         try(BufferedReader r=new BufferedReader(new InputStreamReader(stream,java.nio.charset.StandardCharsets.UTF_8))){
             r.readLine();String line;
-            while((line=r.readLine())!=null){String[] f=line.split("\t",-1);if(f.length>=18)rows.add(f);}
+            while((line=r.readLine())!=null){
+                String[] f=line.split("\t",-1);
+                // The pinned TSV permits absent optional notes and bit-field columns.
+                // Mandatory columns end at confidence (index 16).
+                if(f.length<17)continue;
+                if(f.length<20){
+                    int len=f.length;f=Arrays.copyOf(f,20);Arrays.fill(f,len,20,"");
+                }
+                rows.add(f);
+            }
         }
         Map<String,Integer> uses=new HashMap<>();
         for(String[] f:rows){
