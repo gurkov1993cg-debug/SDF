@@ -149,7 +149,7 @@ public final class MAME extends SDLActivity {
         requestGroup=group;requestBase=group==1?pgGen:glGen;requestDeadline=SystemClock.elapsedRealtime()+6000;
     }
     private void begin(byte[] command,int group,int delay,FirmwareProtocol.Param param,Integer value,byte[] full){
-        if(!playingReady||busy()){updateStatus("Wait for firmware readback");return;}
+        if(!playingReady||busy()||queuedProgram>=0||nativeClockMs()<programSelectAt){updateStatus("Wait for firmware readback");return;}
         if(!push(command)){updateStatus("Command queue full");return;}
         pendingMessage=command;pendingGroup=group;pendingAt=nativeClockMs()+delay;
         expectedParam=param;expectedValue=value;expectedProgram=full;
@@ -182,19 +182,19 @@ public final class MAME extends SDLActivity {
                 byte[] p=nativeDump(1),g=nativeDump(0);
                 int pv=FirmwareProtocol.generation(p),gv=FirmwareProtocol.generation(g);
                 boolean changed=false;
-                if(pv!=0&&pv!=pgGen){pgGen=pv;program=FirmwareProtocol.raw(p,FirmwareProtocol.PROGRAM_SIZE);changed=true;}
+                if(pv!=0&&pv!=pgGen){pgGen=pv;if(now>=programSelectAt){program=FirmwareProtocol.raw(p,FirmwareProtocol.PROGRAM_SIZE);changed=true;}}
                 if(gv!=0&&gv!=glGen){glGen=gv;global=FirmwareProtocol.raw(g,FirmwareProtocol.GLOBAL_SIZE);changed=true;}
                 if(!playingReady&&channel>=0&&(pageReady||identityConfirmed||now>=5000)){
                     playingReady=true;updateStatus(identityConfirmed?"Firmware MIDI ready":"MIDI enabled; firmware channel 1 fallback");changed=true;
                 }
-                if(pageReady&&queuedProgram<0){int index=(screen.charAt(0)=='B'?64:0)+10*(screen.charAt(1)-'0')+(screen.charAt(2)-'0');if(index>=0&&index<128&&index!=currentProgram){currentProgram=index;updateProgramButton();}}
-                if(queuedProgram>=0&&playingReady&&now>=programSelectAt&&pendingMessage==null&&requestGroup<0){int psel=queuedProgram;queuedProgram=-1;selectNow(psel,now);}
+                if(pageReady&&queuedProgram<0&&now>=programSelectAt){int index=(screen.charAt(0)=='B'?64:0)+10*(screen.charAt(1)-'0')+(screen.charAt(2)-'0');if(index>=0&&index<128&&index!=currentProgram){currentProgram=index;updateProgramButton();}}
+                if(queuedProgram>=0&&playingReady&&now>=programSelectAt&&pendingMessage==null){int psel=queuedProgram;queuedProgram=-1;requestGroup=-1;selectNow(psel,now);}
                 if(requestGroup>=0){
                     if((requestGroup==1?pgGen:glGen)!=requestBase)finishRequest(true);
                     else if(wall>=requestDeadline)finishRequest(false);
                 }else if(channel>=0){
                     if(pendingMessage!=null&&now>=pendingAt)request(pendingGroup,now);
-                    else if(pendingMessage==null&&needProgram){needProgram=false;request(1,now);}
+                    else if(pendingMessage==null&&needProgram&&now>=programSelectAt){needProgram=false;request(1,now);}
                     else if(pendingMessage==null&&needGlobal&&playingReady){needGlobal=false;request(0,now);}
                 }
                 if(changed&&requestGroup<0)rebuildPage();
@@ -235,7 +235,7 @@ public final class MAME extends SDLActivity {
         Button b=btn(value,r,editable);row.addView(b,new LinearLayout.LayoutParams(0,-2,1));
         parent.addView(row,new LinearLayout.LayoutParams(-1,-2));
     }
-    private void setEnabledState(){boolean enabled=playingReady&&!busy();for(Button b:editButtons)b.setEnabled(enabled);}
+    private void setEnabledState(){boolean enabled=playingReady&&!busy()&&queuedProgram<0&&nativeClockMs()>=programSelectAt;for(Button b:editButtons)b.setEnabled(enabled);}
     private void openPage(String name){page=name;rebuildPage();}
     private boolean isPage(FirmwareProtocol.Param p){
         if(p.group==0)return page.equals("SCALE");
