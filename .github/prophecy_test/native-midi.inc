@@ -10,8 +10,11 @@
 #include <cstdlib>
 #include <cstddef>
 #include "silveton_portamento_protocol.h"
+#include "silveton_pcm_ring.h"
 
 namespace {
+SilvetonPcmRing pcmRing;
+std::atomic<uint64_t> drainedBytes{0};
 constexpr std::size_t MIDI_QUEUE_CAPACITY=32768;
 std::array<uint8_t,MIDI_QUEUE_CAPACITY> hostQueue{};
 std::mutex queueMutex, stateMutex;
@@ -32,7 +35,7 @@ bool popMidi(uint8_t *out,size_t cap,size_t *n,double t) {
     if(!l.owns_lock()) return false;
     *n=std::min(cap,qcount);
     for(size_t i=0;i<*n;++i){out[i]=hostQueue[qr];qr=(qr+1)%MIDI_QUEUE_CAPACITY;}
-    qcount-=*n;return *n!=0;
+    qcount-=*n;drainedBytes.fetch_add(*n,std::memory_order_relaxed);return *n!=0;
 }
 template<size_t N> bool unpackDump(const uint8_t *b,size_t n,uint8_t func,std::array<uint8_t,N> &out) {
     constexpr size_t packed=(N/7)*8+(N%7?N%7+1:0);
@@ -112,7 +115,7 @@ template<size_t N> jbyteArray snapshot(JNIEnv *env,const std::array<uint8_t,N>&r
 extern "C" JNIEXPORT void JNICALL Java_org_mamedev_mame_MAME_nativeInitMidi(JNIEnv*,jclass) {
     {std::lock_guard<std::mutex> l(queueMutex);qr=qw=qcount=0;}
     {std::lock_guard<std::mutex> l(stateMutex);programGen=globalGen=0;lcd.fill(0);}
-    drops.store(0);firmwareChannel.store(-1);emuMs.store(0);panelPulse.store(0);portaSnapshot.store(0);
+    drops.store(0);drainedBytes.store(0);firmwareChannel.store(-1);emuMs.store(0);panelPulse.store(0);portaSnapshot.store(0);
     audioConfig();
     kprop_set_host_midi_pop(popMidi);
     kprop_set_host_midi_tx(midiTx);
@@ -143,5 +146,24 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_mamedev_mame_MAME_nativePanelPuls
     uint32_t expected=0;
     return panelPulse.compare_exchange_strong(expected,(uint32_t(row)<<16)|(uint32_t(bit)<<8)|100)?JNI_TRUE:JNI_FALSE;
 }
+extern "C" void silveton_android_pcm_open(){pcmRing.open();}
+extern "C" void silveton_android_pcm_close(){pcmRing.close();}
+extern "C" void silveton_android_pcm_push(const int16_t *data,int frames){
+    if(frames>0)pcmRing.push(data,size_t(frames));
+}
+extern "C" JNIEXPORT jint JNICALL Java_org_mamedev_mame_AndroidPcm_nativePull(JNIEnv *env,jclass,jshortArray a) {
+    if(!a)return 0;
+    std::array<int16_t,2048> data{};
+    auto frames=pcmRing.pull(data.data(),std::min<size_t>(data.size(),env->GetArrayLength(a))/2);
+    if(frames)env->SetShortArrayRegion(a,0,jsize(frames*2),data.data());
+    return jint(frames);
+}
+extern "C" JNIEXPORT jlongArray JNICALL Java_org_mamedev_mame_AndroidPcm_nativeStats(JNIEnv *env,jclass) {
+    auto s=pcmRing.stats();std::array<jlong,5> v{};
+    for(size_t i=0;i<s.size();++i)v[i]=jlong(s[i]);
+    auto a=env->NewLongArray(5);if(a)env->SetLongArrayRegion(a,0,5,v.data());return a;
+}
+extern "C" JNIEXPORT void JNICALL Java_org_mamedev_mame_AndroidPcm_nativeClear(JNIEnv*,jclass){pcmRing.clear();}
+extern "C" JNIEXPORT jlong JNICALL Java_org_mamedev_mame_MAME_nativeDrainedBytes(JNIEnv*,jclass){return jlong(drainedBytes.load(std::memory_order_relaxed));}
 extern "C" JNIEXPORT jlong JNICALL Java_org_mamedev_mame_MAME_nativePortamentoSnapshot(JNIEnv*,jclass){return static_cast<jlong>(portaSnapshot.load());}
 #endif

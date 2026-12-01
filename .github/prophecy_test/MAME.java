@@ -15,6 +15,7 @@ public final class MAME extends SDLActivity {
     private static native void nativeInitMidi();
     private static native boolean nativePushMidi(byte[] bytes,int off,int len);
     private static native int nativeMidiDrops();
+    private static native long nativeDrainedBytes();
     private static native int nativeChannel();
     private static native long nativeClockMs();
     private static native String nativeLcd();
@@ -22,7 +23,15 @@ public final class MAME extends SDLActivity {
     private static native boolean nativePanelPulse(int row,int bit);
 
     private volatile boolean bridgeReady=false, playingReady=false;
-    private volatile int channel=-1,inputChannel=0,transpose=0,octave=0;
+    private volatile int channel=-1,inputChannel=-1,transpose=0,octave=0;
+    private boolean identityConfirmed=false;
+    private final AndroidPcm pcm=new AndroidPcm();
+    private final java.util.concurrent.atomic.AtomicLong midiNotes=new java.util.concurrent.atomic.AtomicLong(),sentNotes=new java.util.concurrent.atomic.AtomicLong();
+    private volatile int lastMidiChannel=-1;
+    private long programSelectAt=0;
+    private int queuedProgram=-1;
+    private Button programButton;
+    private TextView audioStatus;
     private boolean destroyed=false;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private MidiManager manager; private MidiDevice device; private MidiOutputPort port;
@@ -61,24 +70,28 @@ public final class MAME extends SDLActivity {
             heldNotes.clear();
         }
     }
-    private void note(int key,int velocity,boolean on) {
+    private void note(int key,int velocity,boolean on) { noteFrom(16,key,velocity,on); }
+    private void noteFrom(int source,int key,int velocity,boolean on) {
         synchronized(noteLock){
             if(!playingReady||channel<0)return;
             if(on&&velocity>0){
                 int actual=Math.max(0,Math.min(127,key+transpose+12*octave));
-                Integer old=heldNotes.put(key,actual);
+                int token=(source<<8)|key;
+                Integer old=heldNotes.put(token,actual);
                 if(old!=null)push(FirmwareProtocol.bytes(0x80|channel,old,0));
-                push(FirmwareProtocol.bytes(0x90|channel,actual,velocity));
+                if(push(FirmwareProtocol.bytes(0x90|channel,actual,velocity)))sentNotes.incrementAndGet();
+                else heldNotes.remove(token);
             }else{
-                Integer actual=heldNotes.remove(key);
+                Integer actual=heldNotes.remove((source<<8)|key);
                 if(actual!=null)push(FirmwareProtocol.bytes(0x80|channel,actual,0));
             }
         }
     }
     private void playMessage(int s,int a,int b){
-        if(!playingReady||channel<0||(s&15)!=inputChannel)return;
         int type=s&0xf0;
-        if(type==0x90||type==0x80){note(a,b,type==0x90);return;}
+        if(type==0x90&&b>0){midiNotes.incrementAndGet();lastMidiChannel=s&15;}
+        if(!playingReady||channel<0||(inputChannel>=0&&(s&15)!=inputChannel))return;
+        if(type==0x90||type==0x80){noteFrom(s&15,a,b,type==0x90);return;}
         if(type==0xa0||type==0xd0||type==0xc0)return;
         if(type==0xb0&&(a==1||a==2||a==11||a==5||a==65||a==84||a==0||a==32||a==6||a==38||a==96||a==97||a>=98&&a<=101))return;
         if(type==0xb0||type==0xe0)push(FirmwareProtocol.bytes(type|channel,a,b));
@@ -133,7 +146,7 @@ public final class MAME extends SDLActivity {
     };
     private void request(int group,long now){
         if(!push(FirmwareProtocol.request(channel,group))){updateStatus("MIDI request queue full");return;}
-        requestGroup=group;requestBase=group==1?pgGen:glGen;requestDeadline=SystemClock.elapsedRealtime()+30000;
+        requestGroup=group;requestBase=group==1?pgGen:glGen;requestDeadline=SystemClock.elapsedRealtime()+6000;
     }
     private void begin(byte[] command,int group,int delay,FirmwareProtocol.Param param,Integer value,byte[] full){
         if(!playingReady||busy()){updateStatus("Wait for firmware readback");return;}
@@ -149,7 +162,7 @@ public final class MAME extends SDLActivity {
             if(match&&expectedProgram!=null)match=Arrays.equals(expectedProgram,program);
             updateStatus(match?"Firmware readback verified":"Not confirmed by firmware; displayed values are actual readback");
             pendingMessage=null;expectedParam=null;expectedValue=null;expectedProgram=null;
-        }else if(!success)updateStatus("Firmware dump timed out; use READ");
+        }else if(!success)updateStatus("Editor readback unavailable; playing remains enabled");
         else updateStatus("Original firmware ready");
         requestGroup=-1;
         rebuildPage();
@@ -163,16 +176,19 @@ public final class MAME extends SDLActivity {
                 if(lcd!=null&&!lcd.getText().toString().equals(screen))lcd.setText(screen);
                 boolean pageReady=screen!=null&&screen.matches("(?s)^[AB][0-9][0-9]:.*");
                 int ch=nativeChannel();
-                if(ch>=0)channel=ch;
-                if(channel<0&&pageReady&&now-identityAt>=1000){if(push(FirmwareProtocol.bytes(0xf0,0x7e,0x7f,6,1,0xf7)))identityAt=now;}
+                if(ch>=0){if(channel>=0&&channel!=ch)panic();channel=ch;identityConfirmed=true;}
+                if(!identityConfirmed&&(pageReady||now>=5000)&&now-identityAt>=1500){if(push(FirmwareProtocol.bytes(0xf0,0x7e,0x7f,6,1,0xf7)))identityAt=now;}
+                if(channel<0&&(pageReady||now>=5000))channel=0; // Default factory channel; later identity overrides it.
                 byte[] p=nativeDump(1),g=nativeDump(0);
                 int pv=FirmwareProtocol.generation(p),gv=FirmwareProtocol.generation(g);
                 boolean changed=false;
                 if(pv!=0&&pv!=pgGen){pgGen=pv;program=FirmwareProtocol.raw(p,FirmwareProtocol.PROGRAM_SIZE);changed=true;}
                 if(gv!=0&&gv!=glGen){glGen=gv;global=FirmwareProtocol.raw(g,FirmwareProtocol.GLOBAL_SIZE);changed=true;}
-                if(!playingReady&&channel>=0&&program!=null){
-                    playingReady=true;updateStatus("Original firmware ready");changed=true;
+                if(!playingReady&&channel>=0&&(pageReady||identityConfirmed||now>=5000)){
+                    playingReady=true;updateStatus(identityConfirmed?"Firmware MIDI ready":"MIDI enabled; firmware channel 1 fallback");changed=true;
                 }
+                if(pageReady&&queuedProgram<0){int index=(screen.charAt(0)=='B'?64:0)+10*(screen.charAt(1)-'0')+(screen.charAt(2)-'0');if(index>=0&&index<128&&index!=currentProgram){currentProgram=index;updateProgramButton();}}
+                if(queuedProgram>=0&&playingReady&&now>=programSelectAt&&pendingMessage==null&&requestGroup<0){int psel=queuedProgram;queuedProgram=-1;selectNow(psel,now);}
                 if(requestGroup>=0){
                     if((requestGroup==1?pgGen:glGen)!=requestBase)finishRequest(true);
                     else if(wall>=requestDeadline)finishRequest(false);
@@ -182,10 +198,11 @@ public final class MAME extends SDLActivity {
                     else if(pendingMessage==null&&needGlobal&&playingReady){needGlobal=false;request(0,now);}
                 }
                 if(changed&&requestGroup<0)rebuildPage();
+                if(audioStatus!=null)audioStatus.setText(pcm.stats());
                 if(status!=null){
                     String speed="";
                     if(lastWall>0&&wall-lastWall>=200){double percent=100.0*(now-lastEmu)/(wall-lastWall);speed=" | RT "+Math.round(percent)+"%";}
-                    status.setText(message+" | "+connection+" | drops "+nativeMidiDrops()+speed);
+                    status.setText(message+" | "+connection+" | IN "+midiNotes.get()+" ch "+(lastMidiChannel+1)+" | NOTE "+sentNotes.get()+" | UART "+nativeDrainedBytes()+" | drops "+nativeMidiDrops()+speed);
                     lastWall=wall;lastEmu=now;
                 }
                 setEnabledState();
@@ -195,10 +212,10 @@ public final class MAME extends SDLActivity {
     };
     @Override protected String[] getArguments(){
         String b=getFilesDir().getAbsolutePath();
-        return new String[]{"korgprop","-rompath",b+"/roms","-samplerate","48000","-video","none","-skip_gameinfo",
+        return new String[]{"korgprop","-rompath",b+"/roms","-samplerate","48000","-video","none","-sound","sdl","-volume","0","-noreadconfig","-skip_gameinfo",
             "-nvram_directory",b+"/nvram","-cfg_directory",b+"/cfg","-input_directory",b+"/inp","-state_directory",b+"/sta"};
     }
-    @Override protected void main(){nativeInitMidi();bridgeReady=true;super.main();playingReady=false;bridgeReady=false;}
+    @Override protected void main(){nativeInitMidi();bridgeReady=true;pcm.start();try{super.main();}finally{pcm.stop();playingReady=false;bridgeReady=false;}}
     private int dp(int x){return (int)(x*getResources().getDisplayMetrics().density+.5f);}
     private LinearLayout vertical(){LinearLayout x=new LinearLayout(this);x.setOrientation(LinearLayout.VERTICAL);return x;}
     private TextView label(String t,int size,int color){
@@ -277,11 +294,15 @@ public final class MAME extends SDLActivity {
         String[] values=new String[max-min+1];for(int i=0;i<values.length;i++)values[i]=Integer.toString(i+min);
         new AlertDialog.Builder(this).setTitle(name).setSingleChoiceItems(values,initial-min,(d,i)->{d.dismiss();action.accept(i+min);rebuildPage();}).setNegativeButton("Cancel",null).show();
     }
+    private String slotName(int p){return String.format(Locale.US,"%s%02d",p<64?"A":"B",p%64);}
+    private void updateProgramButton(){if(programButton!=null)programButton.setText(slotName(queuedProgram>=0?queuedProgram:currentProgram)+"  SELECT SOUND");}
+    private void selectNow(int p,long now){panic();if(!push(FirmwareProtocol.select(channel,p))){updateStatus("Program command queue full");return;}currentProgram=p;programSelectAt=now+800;program=null;needProgram=true;updateProgramButton();updateStatus("Selected "+slotName(p)+"; waiting for name");rebuildPage();}
+    private void selectProgram(int p){if(!playingReady){updateStatus("Firmware starting; choose sound after boot");return;}queuedProgram=(p+128)%128;updateProgramButton();}
+    private void stepProgram(int delta){selectProgram((queuedProgram>=0?queuedProgram:currentProgram)+delta);}
     private void chooseProgram(){
-        if(!playingReady||busy()){updateStatus("Wait for firmware readback");return;}
         String[] names=new String[128];for(int i=0;i<128;i++)names[i]=String.format(Locale.US,"%s%02d",i<64?"A":"B",i%64);
         new AlertDialog.Builder(this).setTitle("Select original program").setSingleChoiceItems(names,currentProgram,(d,i)->{
-            d.dismiss();panic();currentProgram=i;begin(FirmwareProtocol.select(channel,i),1,850,null,null,null);
+            d.dismiss();selectProgram(i);
         }).setNegativeButton("Cancel",null).show();
     }
     private File soundDir(){File d=new File(getFilesDir(),"user-programs");d.mkdirs();return d;}
@@ -317,10 +338,8 @@ public final class MAME extends SDLActivity {
     private void rebuildPage(){
         if(body==null)return;
         body.removeAllViews();editButtons.clear();
-        if(programLabel!=null)programLabel.setText(FirmwareProtocol.name(program));
+        if(programLabel!=null)programLabel.setText(program==null?"Original Prophecy":FirmwareProtocol.name(program));updateProgramButton();
         if(page.equals("PLAY")){
-            section("Program");
-            body.addView(btn("Select Program A / B",()->chooseProgram(),true));
             section("Portamento");
             field(param(640),"Portamento ON/OFF");field(param(174),"Time (0–99)");field(param(173),"Mode");field(param(175),"Velocity control");
             section("Performance");
@@ -329,7 +348,7 @@ public final class MAME extends SDLActivity {
             field(param(320),"Attack Time");field(param(322),"Decay Time");field(param(325),"Sustain Level");field(param(326),"Release Time");
         }else if(page.equals("MIDI")){
             section("MIDI Input");
-            row(body,"Input channel",Integer.toString(inputChannel+1),()->number("MIDI Input Channel",inputChannel+1,1,16,v->{panic();inputChannel=v-1;}),false);
+            row(body,"Input channel",inputChannel<0?"OMNI":Integer.toString(inputChannel+1),()->{String[] a=new String[17];a[0]="OMNI (all channels)";for(int i=1;i<=16;i++)a[i]="Channel "+i;new AlertDialog.Builder(this).setTitle("MIDI input").setSingleChoiceItems(a,inputChannel+1,(d,i)->{panic();inputChannel=i-1;d.dismiss();rebuildPage();}).setNegativeButton("Cancel",null).show();},false);
             body.addView(label("USB MIDI auto-connect. CC1 / CC2 / CC11 and pressure blocked at input. Sustain and pitch bend retained.",15,INK));
             body.addView(btn("Reconnect MIDI",()->{panic();closeMidi();chooseMidi();},false));
         }else if(page.equals("PANEL")){
@@ -364,12 +383,17 @@ public final class MAME extends SDLActivity {
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.HORIZONTAL);root.setBackgroundColor(DARK);
         LinearLayout left=vertical();left.setPadding(dp(4),dp(4),dp(4),dp(4));
         left.addView(label("SILVETON\nMOSS",20,Color.WHITE));side(left,"PROG",()->openPage("PLAY"));
-        side(left,"SELECT",()->chooseProgram());side(left,"WRITE",()->saveSound());side(left,"LOAD",()->loadSound());side(left,"PANEL",()->openPage("PANEL"));
+        side(left,"WRITE",()->saveSound());side(left,"LOAD",()->loadSound());side(left,"PANEL",()->openPage("PANEL"));
         root.addView(left,new LinearLayout.LayoutParams(dp(110),-1));
         LinearLayout middle=vertical();middle.setBackgroundColor(PAPER);
-        programLabel=label("Original Prophecy",23,LIGHT);programLabel.setBackgroundColor(INK);middle.addView(programLabel);
+        programLabel=label("Original Prophecy",20,LIGHT);programLabel.setBackgroundColor(INK);middle.addView(programLabel);
+        LinearLayout programs=new LinearLayout(this);
+        Button prev=btn("PREV",()->stepProgram(-1),false);programs.addView(prev,new LinearLayout.LayoutParams(dp(80),dp(44)));
+        programButton=btn("A00  SELECT SOUND",()->chooseProgram(),false);programs.addView(programButton,new LinearLayout.LayoutParams(0,dp(44),1));
+        Button next=btn("NEXT",()->stepProgram(1),false);programs.addView(next,new LinearLayout.LayoutParams(dp(80),dp(44)));middle.addView(programs);
         lcd=label("",15,LIGHT);lcd.setTypeface(android.graphics.Typeface.MONOSPACE);lcd.setBackgroundColor(INK);middle.addView(lcd);
-        status=label(message,13,INK);middle.addView(status);
+        status=label(message,12,INK);middle.addView(status);
+        audioStatus=label("Audio starting",12,INK);middle.addView(audioStatus);
         ScrollView scroll=new ScrollView(this);body=vertical();body.setPadding(dp(6),0,dp(6),0);scroll.addView(body);middle.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         keyboard=new LinearLayout(this);String[] keys={"C","C#","D","D#","E","F","F#","G","G#","A","A#","B","C"};
         for(int i=0;i<keys.length;i++){
@@ -384,7 +408,7 @@ public final class MAME extends SDLActivity {
         bar.addView(tabs);middle.addView(bar);
         root.addView(middle,new LinearLayout.LayoutParams(0,-1,1));
         LinearLayout right=vertical();right.setPadding(dp(4),dp(4),dp(4),dp(4));
-        side(right,"PANIC",()->panic());side(right,"READ",()->{if(!busy()){needProgram=true;needGlobal=true;updateStatus("Reading firmware");}});
+        side(right,"PANIC",()->panic());side(right,"ENTER",()->panel(1,6));side(right,"READ",()->{if(!busy()){needProgram=true;needGlobal=true;updateStatus("Reading firmware");}});
         side(right,"PITCH",()->openPage("PITCH"));side(right,"SCALE",()->openPage("SCALE"));side(right,"MIDI",()->openPage("MIDI"));
         right.addView(label("48 kHz\nMONO",15,Color.WHITE));root.addView(right,new LinearLayout.LayoutParams(dp(95),-1));
         mLayout.addView(root,new android.widget.RelativeLayout.LayoutParams(-1,-1));rebuildPage();
@@ -396,6 +420,7 @@ public final class MAME extends SDLActivity {
         buildUI();manager=(MidiManager)getSystemService(Context.MIDI_SERVICE);
         if(manager!=null){manager.registerDeviceCallback(devices,handler);chooseMidi();}handler.post(monitor);
     }
-    @Override protected void onPause(){panic();super.onPause();}
-    @Override protected void onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);if(manager!=null)manager.unregisterDeviceCallback(devices);closeMidi();super.onDestroy();}
+    @Override protected void onPause(){panic();pcm.pause();super.onPause();}
+    @Override protected void onResume(){super.onResume();pcm.resume();}
+    @Override protected void onDestroy(){destroyed=true;pcm.stop();handler.removeCallbacksAndMessages(null);if(manager!=null)manager.unregisterDeviceCallback(devices);closeMidi();super.onDestroy();}
 }

@@ -1,4 +1,4 @@
-name: SILVETON MOSS Prophecy 0.6.1 APK
+name: SILVETON MOSS Prophecy 0.6.2 APK
 on:
   push:
     branches: [prophecy-android-test]
@@ -61,6 +61,8 @@ jobs:
           java -cp "$RUNNER_TEMP/protocol-classes" org.mamedev.mame.FirmwareProtocolTest upstream/src/editor/deep_editor_manifest.tsv
           g++ -std=c++17 -O2 -Wall -Wextra -Werror .github/prophecy_test/test_portamento.cpp -o "$RUNNER_TEMP/test-portamento"
           "$RUNNER_TEMP/test-portamento"
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror .github/prophecy_test/test_pcm_ring.cpp -pthread -o "$RUNNER_TEMP/test-pcm"
+          "$RUNNER_TEMP/test-pcm"
       - name: Prepare unified Android player and editor
         shell: bash
         run: |
@@ -71,7 +73,7 @@ jobs:
           rm -rf "$JAVA/org/libsdl/app"
           mkdir -p "$JAVA/org/libsdl" "$JAVA/org/mamedev/mame"
           cp -a "$RUNNER_TEMP/SDL/android-project/app/src/main/java/org/libsdl/app" "$JAVA/org/libsdl/"
-          cp "$SRC/ProphecyLauncher.java" "$SRC/MAME.java" "$SRC/FirmwareProtocol.java" "$JAVA/org/mamedev/mame/"
+          cp "$SRC/ProphecyLauncher.java" "$SRC/MAME.java" "$SRC/FirmwareProtocol.java" "$SRC/AndroidPcm.java" "$JAVA/org/mamedev/mame/"
           cp "$SRC/AndroidManifest.xml" "$APP/src/main/AndroidManifest.xml"
           cp "$SRC/app.build.gradle" "$APP/build.gradle"
           mkdir -p "$APP/src/main/assets/licenses"
@@ -90,7 +92,7 @@ jobs:
         id: native-cache
         with:
           path: .native-cache
-          key: prophecy-native-arm64-v3-9883dc8-eb19791-sdl340-ndk272-${{ hashFiles('.github/prophecy_test/native-midi.inc', '.github/prophecy_test/silveton_portamento_protocol.h') }}
+          key: prophecy-native-arm64-v3-9883dc8-eb19791-sdl340-ndk272-${{ hashFiles('.github/prophecy_test/native-midi.inc', '.github/prophecy_test/silveton_portamento_protocol.h', '.github/prophecy_test/silveton_pcm_ring.h', '.github/prophecy_test/patch_android_audio.py') }}
       - name: Generate upstream clean-room test ROMs
         if: steps.native-cache.outputs.cache-hit != 'true'
         run: python3 upstream/scripts/build_ci_probe_roms.py "$RUNNER_TEMP/probe-roms" --receipt "$RUNNER_TEMP/probe-rom-receipt.json"
@@ -123,6 +125,8 @@ jobs:
         run: |
           set -euo pipefail
           cp .github/prophecy_test/silveton_portamento_protocol.h upstream/extern/mame/src/mame/korg/
+          cp .github/prophecy_test/silveton_pcm_ring.h upstream/extern/mame/src/mame/korg/
+          python3 .github/prophecy_test/patch_android_audio.py upstream/extern/mame
           cat .github/prophecy_test/native-midi.inc >> upstream/extern/mame/src/mame/korg/korgprophecy.cpp
       - name: Compile actual Prophecy machine and TMS57002 DSP for Android ARM64
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -165,10 +169,13 @@ jobs:
             if grep -Fq 'libc++_shared.so' "$RUNNER_TEMP/needed.txt"; then cp "$CXX_SHARED" .native-cache/libs/; fi
           done
           "$BIN/llvm-nm" -D --defined-only .native-cache/libs/libmain.so > .native-cache/receipt/jni-symbols.txt
-          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse; do
+          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse nativeDrainedBytes; do
             grep -q " Java_org_mamedev_mame_MAME_$sym$" .native-cache/receipt/jni-symbols.txt
           done
-          grep -q ' SDL_main$' .native-cache/receipt/jni-symbols.txt
+          for sym in nativePull nativeStats nativeClear; do
+            grep -q " Java_org_mamedev_mame_AndroidPcm_$sym$" .native-cache/receipt/jni-symbols.txt
+          done
+          grep -q ' SDL_main
           (cd .native-cache && sha256sum libs/*.so > SHA256.txt)
       - name: Save reusable native engine immediately
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -186,7 +193,7 @@ jobs:
           cp .native-cache/libs/*.so "$LIBS/"
           mkdir -p "$RUNNER_TEMP/receipt"
           cp -a .native-cache/receipt/. "$RUNNER_TEMP/receipt/"
-          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse; do
+          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse nativeDrainedBytes; do
             grep -q " Java_org_mamedev_mame_MAME_$sym$" "$RUNNER_TEMP/receipt/jni-symbols.txt"
           done
       - name: Compile signed unified APK
@@ -199,16 +206,16 @@ jobs:
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           mkdir -p dist
           test -s "$APK"
-          cp "$APK" dist/SILVETON-MOSS-0.6.1.apk
+          cp "$APK" dist/SILVETON-MOSS-0.6.2.apk
           "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
           "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
-          grep -F "package: name='com.silveton.moss.prophecy' versionCode='7' versionName='0.6.1'" dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss.prophecy' versionCode='8' versionName='0.6.2'" dist/APK-info.txt
           unzip -Z1 "$APK" > dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libmain.so' dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libSDL3.so' dist/APK-entries.txt
           if grep -Ei '(^|/)(ic12_v17\.bin|ic22_v17\.bin|korgprop\.zip)$' dist/APK-entries.txt; then echo 'ERROR: firmware must not be embedded'; exit 1; fi
           cp "$RUNNER_TEMP/receipt/arm64-elf.txt" dist/
-          (cd dist && sha256sum SILVETON-MOSS-0.6.1.apk > SHA256.txt)
+          (cd dist && sha256sum SILVETON-MOSS-0.6.2.apk > SHA256.txt)
       - name: Export offline APK signing tools (no ROMs)
         shell: bash
         run: |
@@ -216,11 +223,11 @@ jobs:
           mkdir -p offline-tools
           cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" offline-tools/
           cp "$ANDROID_HOME/build-tools/35.0.0/zipalign" offline-tools/
-          cp dist/SILVETON-MOSS-0.6.1.apk offline-tools/
+          cp dist/SILVETON-MOSS-0.6.2.apk offline-tools/
           cp dist/SHA256.txt offline-tools/
       - uses: actions/upload-artifact@v4
         with:
-          name: SILVETON-MOSS-0.6.1-offline-packaging
+          name: SILVETON-MOSS-0.6.2-offline-packaging
           path: offline-tools/
           if-no-files-found: error
       - name: Package exact corresponding open-source inputs and build recipe
@@ -235,12 +242,12 @@ jobs:
           cp -a .github/prophecy_test "$P/recipe/"
           cp .github/workflows/prophecy-android-test.yml "$P/recipe/"
           printf 'Profligacy %s\nMAME %s\nSDL %s\nBuild recipe SDF %s\nNo original firmware included.\n' "$PROPHECY_SHA" "$MAME_SHA" "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" "$GITHUB_SHA" > "$P/source-refs.txt"
-          tar -czf dist/SILVETON-MOSS-0.6.1-corresponding-source.tar.gz -C "$P" .
+          tar -czf dist/SILVETON-MOSS-0.6.2-corresponding-source.tar.gz -C "$P" .
       - uses: actions/upload-artifact@v4
         with:
-          name: SILVETON-MOSS-0.6.1-APK
+          name: SILVETON-MOSS-0.6.2-APK
           path: |
-            dist/SILVETON-MOSS-0.6.1.apk
+            dist/SILVETON-MOSS-0.6.2.apk
             dist/SHA256.txt
             dist/APK-info.txt
             dist/arm64-elf.txt
@@ -251,5 +258,90 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="silveton-moss-0.6.1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" dist/SILVETON-MOSS-0.6.1.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.1-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.1 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. Public APK accepts one-time ROM import; private APK can auto-install verified firmware assets. No proprietary ROMs are included in GitHub builds. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'
+          TAG="silveton-moss-0.6.2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.6.2.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.2-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.2 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. Public APK accepts one-time ROM import; private APK can auto-install verified firmware assets. No proprietary ROMs are included in GitHub builds. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'
+ .native-cache/receipt/jni-symbols.txt
+          (cd .native-cache && sha256sum libs/*.so > SHA256.txt)
+      - name: Save reusable native engine immediately
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .native-cache
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+      - name: Verify and package cached or newly built native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd .native-cache && sha256sum -c SHA256.txt)
+          LIBS=upstream/extern/mame/android-project/app/src/main/libs/arm64-v8a
+          mkdir -p "$LIBS"
+          cp .native-cache/libs/*.so "$LIBS/"
+          mkdir -p "$RUNNER_TEMP/receipt"
+          cp -a .native-cache/receipt/. "$RUNNER_TEMP/receipt/"
+          for sym in nativeInitMidi nativePushMidi nativeMidiDrops nativeChannel nativeClockMs nativeLcd nativeDump nativePanelPulse nativeDrainedBytes; do
+            grep -q " Java_org_mamedev_mame_MAME_$sym$" "$RUNNER_TEMP/receipt/jni-symbols.txt"
+          done
+      - name: Compile signed unified APK
+        run: gradle -p upstream/extern/mame/android-project --stacktrace :app:assembleRelease
+      - name: Verify the actual APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=upstream/extern/mame/android-project/app/build/outputs/apk/release/app-release.apk
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p dist
+          test -s "$APK"
+          cp "$APK" dist/SILVETON-MOSS-0.6.2.apk
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss.prophecy' versionCode='8' versionName='0.6.2'" dist/APK-info.txt
+          unzip -Z1 "$APK" > dist/APK-entries.txt
+          grep -Fx 'lib/arm64-v8a/libmain.so' dist/APK-entries.txt
+          grep -Fx 'lib/arm64-v8a/libSDL3.so' dist/APK-entries.txt
+          if grep -Ei '(^|/)(ic12_v17\.bin|ic22_v17\.bin|korgprop\.zip)$' dist/APK-entries.txt; then echo 'ERROR: firmware must not be embedded'; exit 1; fi
+          cp "$RUNNER_TEMP/receipt/arm64-elf.txt" dist/
+          (cd dist && sha256sum SILVETON-MOSS-0.6.2.apk > SHA256.txt)
+      - name: Export offline APK signing tools (no ROMs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p offline-tools
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" offline-tools/
+          cp "$ANDROID_HOME/build-tools/35.0.0/zipalign" offline-tools/
+          cp dist/SILVETON-MOSS-0.6.2.apk offline-tools/
+          cp dist/SHA256.txt offline-tools/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-MOSS-0.6.2-offline-packaging
+          path: offline-tools/
+          if-no-files-found: error
+      - name: Package exact corresponding open-source inputs and build recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/prophecy-source"
+          mkdir -p "$P/recipe"
+          git -C upstream/extern/mame archive --format=tar.gz --prefix=mame/ --output="$P/mame.tar.gz" "$MAME_SHA"
+          git -C upstream archive --format=tar.gz --prefix=profligacy/ --output="$P/profligacy.tar.gz" "$PROPHECY_SHA"
+          git -C "$RUNNER_TEMP/SDL" archive --format=tar.gz --prefix=SDL/ --output="$P/SDL.tar.gz" HEAD
+          cp -a .github/prophecy_test "$P/recipe/"
+          cp .github/workflows/prophecy-android-test.yml "$P/recipe/"
+          printf 'Profligacy %s\nMAME %s\nSDL %s\nBuild recipe SDF %s\nNo original firmware included.\n' "$PROPHECY_SHA" "$MAME_SHA" "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" "$GITHUB_SHA" > "$P/source-refs.txt"
+          tar -czf dist/SILVETON-MOSS-0.6.2-corresponding-source.tar.gz -C "$P" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-MOSS-0.6.2-APK
+          path: |
+            dist/SILVETON-MOSS-0.6.2.apk
+            dist/SHA256.txt
+            dist/APK-info.txt
+            dist/arm64-elf.txt
+          if-no-files-found: error
+      - name: Publish verified standalone test APK and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="silveton-moss-0.6.2-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.6.2.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.2-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.2 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. Public APK accepts one-time ROM import; private APK can auto-install verified firmware assets. No proprietary ROMs are included in GitHub builds. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'
