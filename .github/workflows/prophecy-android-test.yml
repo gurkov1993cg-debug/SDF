@@ -1,4 +1,4 @@
-name: SILVETON MOSS Prophecy 0.6.0 APK
+name: SILVETON MOSS Prophecy 0.6.1 APK
 on:
   push:
     branches: [prophecy-android-test]
@@ -199,16 +199,30 @@ jobs:
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           mkdir -p dist
           test -s "$APK"
-          cp "$APK" dist/SILVETON-MOSS-0.6.0.apk
+          cp "$APK" dist/SILVETON-MOSS-0.6.1.apk
           "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
           "$TOOLS/aapt" dump badging "$APK" | tee dist/APK-info.txt
-          grep -F "package: name='com.silveton.moss.prophecy' versionCode='6' versionName='0.6.0'" dist/APK-info.txt
+          grep -F "package: name='com.silveton.moss.prophecy' versionCode='7' versionName='0.6.1'" dist/APK-info.txt
           unzip -Z1 "$APK" > dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libmain.so' dist/APK-entries.txt
           grep -Fx 'lib/arm64-v8a/libSDL3.so' dist/APK-entries.txt
           if grep -Ei '(^|/)(ic12_v17\.bin|ic22_v17\.bin|korgprop\.zip)$' dist/APK-entries.txt; then echo 'ERROR: firmware must not be embedded'; exit 1; fi
           cp "$RUNNER_TEMP/receipt/arm64-elf.txt" dist/
-          (cd dist && sha256sum SILVETON-MOSS-0.6.0.apk > SHA256.txt)
+          (cd dist && sha256sum SILVETON-MOSS-0.6.1.apk > SHA256.txt)
+      - name: Export offline APK signing tools (no ROMs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p offline-tools
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" offline-tools/
+          cp "$ANDROID_HOME/build-tools/35.0.0/zipalign" offline-tools/
+          cp dist/SILVETON-MOSS-0.6.1.apk offline-tools/
+          cp dist/SHA256.txt offline-tools/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-MOSS-0.6.1-offline-packaging
+          path: offline-tools/
+          if-no-files-found: error
       - name: Package exact corresponding open-source inputs and build recipe
         shell: bash
         run: |
@@ -221,12 +235,12 @@ jobs:
           cp -a .github/prophecy_test "$P/recipe/"
           cp .github/workflows/prophecy-android-test.yml "$P/recipe/"
           printf 'Profligacy %s\nMAME %s\nSDL %s\nBuild recipe SDF %s\nNo original firmware included.\n' "$PROPHECY_SHA" "$MAME_SHA" "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" "$GITHUB_SHA" > "$P/source-refs.txt"
-          tar -czf dist/SILVETON-MOSS-0.6.0-corresponding-source.tar.gz -C "$P" .
+          tar -czf dist/SILVETON-MOSS-0.6.1-corresponding-source.tar.gz -C "$P" .
       - uses: actions/upload-artifact@v4
         with:
-          name: SILVETON-MOSS-0.6.0-APK
+          name: SILVETON-MOSS-0.6.1-APK
           path: |
-            dist/SILVETON-MOSS-0.6.0.apk
+            dist/SILVETON-MOSS-0.6.1.apk
             dist/SHA256.txt
             dist/APK-info.txt
             dist/arm64-elf.txt
@@ -237,5 +251,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="silveton-moss-0.6.0-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$TAG" dist/SILVETON-MOSS-0.6.0.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.0-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.0 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. ROM import is one-time; no proprietary ROM files are distributed. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'
+          TAG="silveton-moss-0.6.1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" dist/SILVETON-MOSS-0.6.1.apk dist/SHA256.txt dist/SILVETON-MOSS-0.6.1-corresponding-source.tar.gz --target "$GITHUB_SHA" --title 'SILVETON MOSS 0.6.1 original Prophecy engine' --prerelease --notes 'Unified original-ROM Prophecy mono synthesizer, native ARM64 DSP, integrated program and verified-parameter editor, portamento, USB MIDI, tuning, and local user sounds. Public APK accepts one-time ROM import; private APK can auto-install verified firmware assets. No proprietary ROMs are included in GitHub builds. CC1/2/11 and pressure blocked at external MIDI input. Original program modulation/envelopes remain editable rather than silently altered. Source and build recipe included. Device playback, SysEx transport and real-time performance require tablet validation. Not an EXB-MOSS hardware emulator.'

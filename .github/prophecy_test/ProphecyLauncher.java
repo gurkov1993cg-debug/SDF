@@ -62,6 +62,33 @@ public final class ProphecyLauncher extends Activity {
         start.setEnabled(ok && !importing);
         pick.setEnabled(!importing);
     }
+    // A personal, offline APK can include the user's own verified ROMs as assets.
+    // The public build never includes them. No second application is needed.
+    private boolean installBundledRoms() throws Exception {
+        byte[][] data=new byte[2][];
+        for(int i=0;i<2;i++) {
+            try(InputStream in=getAssets().open("firmware/"+NAMES[i])) {
+                ByteArrayOutputStream out=new ByteArrayOutputStream(SIZES[i]);
+                byte[] buf=new byte[8192];int n;
+                while((n=in.read(buf))!=-1) {
+                    if(out.size()+n>SIZES[i])throw new IOException("Wrong bundled ROM size");
+                    out.write(buf,0,n);
+                }
+                data[i]=out.toByteArray();
+            } catch(java.io.FileNotFoundException e) { return false; }
+            if(data[i].length!=SIZES[i]||!HASHES[i].equals(hash(data[i])))
+                throw new IOException("Bundled ROM verification failed: "+NAMES[i]);
+        }
+        File dir=romDir();
+        if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("Cannot create ROM directory");
+        for(int i=0;i<2;i++){
+            File temp=new File(dir,NAMES[i]+".tmp");
+            try(FileOutputStream out=new FileOutputStream(temp)){out.write(data[i]);out.getFD().sync();}
+            if(!temp.renameTo(new File(dir,NAMES[i])))throw new IOException("Cannot install bundled ROM "+NAMES[i]);
+        }
+        if(!ready())throw new IOException("Bundled ROM installation failed");
+        return true;
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         LinearLayout l=new LinearLayout(this);
@@ -74,7 +101,7 @@ public final class ProphecyLauncher extends Activity {
         title.setTextSize(25); title.setTextColor(Color.WHITE);
         l.addView(title);
         TextView desc=new TextView(this);
-        desc.setText("Native ARM64 emulation test\nOriginal Prophecy 1.7 firmware is required.\nSelect your ROM ZIP. Files remain on this device.");
+        desc.setText("Original Prophecy 1.7 firmware.\nPersonal APKs install the verified bundled firmware automatically.\nPublic APKs support local ROM ZIP import.");
         desc.setTextSize(16); desc.setTextColor(0xffc7d2df);
         desc.setPadding(0,24,0,20); l.addView(desc);
         status=new TextView(this); status.setTextSize(18); status.setTextColor(0xffb7e5c7);
@@ -94,7 +121,10 @@ public final class ProphecyLauncher extends Activity {
         info.setText("Original Prophecy engine. Import ROM 1.7 once, then the integrated player opens automatically. All controls use firmware readback. CC2, CC11 and aftertouch input are ignored.");
         info.setTextSize(14); info.setTextColor(0xffc7d2df); l.addView(info);
         setContentView(l); refresh(null);
-        if(ready()) launchEngine();
+        if(ready()) {launchEngine();return;}
+        try {
+            if(installBundledRoms()){launchEngine();return;}
+        }catch(Exception e){refresh("ROM installation failed: "+e.getMessage());}
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
