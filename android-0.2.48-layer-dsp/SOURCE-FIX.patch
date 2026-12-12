@@ -1,0 +1,1453 @@
+--- a/silveton_pro_payload/CMakeLists.txt
++++ b/silveton_pro_payload/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(SilvetonArranger VERSION 0.2.47 LANGUAGES C CXX)
++project(SilvetonArranger VERSION 0.2.48 LANGUAGES C CXX)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+--- a/silveton_pro_payload/android/app/build.gradle.kts
++++ b/silveton_pro_payload/android/app/build.gradle.kts
+@@ -30,8 +30,8 @@
+         applicationId = "com.silveton.arranger.sets"
+         minSdk = 26
+         targetSdk = 35
+-        versionCode = 253
+-        versionName = "0.2.47"
++        versionCode = 254
++        versionName = "0.2.48"
+ 
+         externalNativeBuild {
+             cmake {
+--- a/silveton_pro_payload/android/settings.gradle.kts
++++ b/silveton_pro_payload/android/settings.gradle.kts
+@@ -14,5 +14,5 @@
+     }
+ }
+ 
+-rootProject.name = "SILVETON-ARRANGER-0.2.47"
++rootProject.name = "SILVETON-ARRANGER-0.2.48"
+ include(":app")
+--- a/silveton_pro_payload/core/CMakeLists.txt
++++ b/silveton_pro_payload/core/CMakeLists.txt
+@@ -109,6 +109,25 @@
+  target_link_libraries(silveton_personal_solo_render PRIVATE silveton_live_core)
+ endif()
+ if(SILVETON_LIVE_BUILD_TESTS)
++ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
++  add_executable(silveton_render_worker_startup_tests tests/RenderWorkerStartupTests.cpp)
++  target_link_libraries(silveton_render_worker_startup_tests PRIVATE silveton_live_core)
++  target_compile_options(silveton_render_worker_startup_tests PRIVATE -UNDEBUG)
++  target_link_options(silveton_render_worker_startup_tests PRIVATE -Wl,--wrap=pthread_setname_np)
++  add_test(NAME silveton_render_worker_startup_tests COMMAND silveton_render_worker_startup_tests)
++ endif()
++ add_executable(silveton_source_pcm_fast_path_tests tests/SourcePcmFastPathTests.cpp)
++ target_link_libraries(silveton_source_pcm_fast_path_tests PRIVATE silveton_live_core)
++ target_compile_options(silveton_source_pcm_fast_path_tests PRIVATE -UNDEBUG)
++ add_test(NAME silveton_source_pcm_fast_path_tests COMMAND silveton_source_pcm_fast_path_tests)
++ add_executable(silveton_dense_held_chord_capacity_tests tests/DenseHeldChordCapacityTests.cpp)
++ target_link_libraries(silveton_dense_held_chord_capacity_tests PRIVATE silveton_live_core)
++ target_compile_options(silveton_dense_held_chord_capacity_tests PRIVATE -UNDEBUG)
++ add_test(NAME silveton_dense_held_chord_capacity_tests COMMAND silveton_dense_held_chord_capacity_tests)
++ add_executable(silveton_style_sound_edit_precedence_tests tests/StyleSoundEditPrecedenceTests.cpp)
++ target_link_libraries(silveton_style_sound_edit_precedence_tests PRIVATE silveton_live_core)
++ target_compile_options(silveton_style_sound_edit_precedence_tests PRIVATE -UNDEBUG)
++ add_test(NAME silveton_style_sound_edit_precedence_tests COMMAND silveton_style_sound_edit_precedence_tests)
+  add_executable(silveton_source_oscillator_import_tests tests/SourceOscillatorImportTests.cpp)
+  target_link_libraries(silveton_source_oscillator_import_tests PRIVATE silveton_live_core)
+  target_compile_options(silveton_source_oscillator_import_tests PRIVATE -UNDEBUG)
+--- a/silveton_pro_payload/core/include/silveton/sampler/SamplerEngine.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/SamplerEngine.h
+@@ -9,6 +9,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <limits>
+ #include <memory>
+ 
+ namespace silveton::sampler {
+@@ -184,8 +185,12 @@
+         std::size_t bytes{0U};
+     };
+     // Spare voices used only to let a voice that was taken over (voice limit)
+-    // fade out for 4 ms; they never start new notes, so polyphony stays 128.
++    // fade out for 4 ms; they never start new notes or add playable capacity.
+     static constexpr std::size_t kTakeoverTailVoices = 16U;
++    static_assert(kMaxVoices > 0 &&
++        static_cast<std::size_t>(kMaxVoices) + kTakeoverTailVoices <=
++            std::numeric_limits<std::uint16_t>::max(),
++        "Voice slots and per-bus counts must fit their 16-bit render indices");
+     // Main and independently moving SUB each need a forward/reverse range plus
+     // a separate loop-wrap history range. Two more tiny endpoint ranges cover
+     // active loop-crossfade initialization. Never merge them into a large span.
+@@ -204,8 +209,9 @@
+ 
+     // PORTA BALANCE of the SILVETON keyboard processor (3..40, default 11):
+     // how its Korg glide model turns TIME into a glide for each interval.
+-    // SILVETON_VOICE_CEILING_V1: how many notes may sound at once (8...128; 128 = as before).
+-    // At the ceiling the quietest note fades out and gives its place away.
++    // Optional explicit ceiling on oscillator voices (8...kMaxVoices).
++    // The application normally uses the complete preallocated capacity.
++    // At an explicit/full ceiling older eligible attacks fade as a group.
+     void setVoiceCeiling(int voices) noexcept;
+     // Audio thread only, after the complete realtime callback (including all
+     // arranger players). Offline render must not depend on host CPU speed.
+--- a/silveton_pro_payload/core/include/silveton/sampler/SamplerTypes.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/SamplerTypes.h
+@@ -29,7 +29,10 @@
+ // Part 0..6 = Upper 1..7, part 7..14 = engine slot 1..8 (inside the COMBI, so a COMBI keeps its engines).
+ constexpr int kEngineSlotCount = 8;
+ constexpr int kPartCount = kUpperCount + kEngineSlotCount;
+-constexpr int kMaxVoices = 128;
++// Capacity counts sounding oscillator/sample layers, not physical keys.
++// A six-note, 64-layer keyboard blend needs 384 independently owned voices.
++// Storage is allocated before rendering; this is not a CPU-derived layer cap.
++constexpr int kMaxVoices = 512;
+ constexpr int kMaxProgramLayers = 32;
+ constexpr int kMaxZonesPerMultisample = 512;
+ constexpr int kMaxListSlots = 256;
+--- a/silveton_pro_payload/core/include/silveton/sampler/SourceModulation.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/SourceModulation.h
+@@ -69,11 +69,17 @@
+         played>high?(played-high)/std::max(1.0F,127.0F-high)*static_cast<float>(ramps[1])/99.0F:0.0F}};
+ }
+ 
+-inline SourceModulationValues sourceModulationValues(const SourceModulationContext& context) noexcept {
+-    SourceModulationValues result;
++// Within one render slice only the five EG/LFO inputs vary at audio rate.
++// A caller that owns an immutable controller/key/velocity context for that
++// slice may prepare the other values once. MIDI or parameter changes must
++// start a new preparation; ordinary callers keep the complete calculation.
++inline SourceModulationValues sourceModulationValues(const SourceModulationContext& context,
++        const SourceModulationValues* invariantInputs=nullptr) noexcept {
++    SourceModulationValues result=invariantInputs!=nullptr?*invariantInputs:SourceModulationValues{};
+     auto& value=result.value;
+     value[1]=context.pitchEnvelope;value[2]=context.filterEnvelope;value[3]=context.amplitudeEnvelope;
+     value[4]=context.lfo[0];value[5]=context.lfo[1];
++    if(invariantInputs!=nullptr)return result;
+     const auto filter=sourceKeyboardRamps(context.key,context.filterKeys,context.filterRamps);
+     const auto amp=sourceKeyboardRamps(context.key,context.amplitudeKeys,context.amplitudeRamps);
+     for(unsigned kind=0U;kind<2U;++kind){
+--- a/silveton_pro_payload/core/include/silveton/sampler/SourceOscillatorRuntime.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/SourceOscillatorRuntime.h
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>
+ #include <limits>
+ 
+ namespace silveton::sampler {
+@@ -207,6 +208,7 @@
+ 
+ struct SourceLfoCursor {
+     double phase{0.0},age{0.0},increment{0.0},periodScale{1.0};
++    double ageSampleRate{0.0},ageStep{1.0};
+     float value{0.0F},randomFrom{0.0F},randomTo{0.0F},offset{0.0F};
+     double delay{0.0},fade{0.0};
+     std::uint32_t randomState{1U};std::uint8_t waveform{0U};
+@@ -255,8 +257,8 @@
+         increment=std::clamp(frequency,.00001,500.0)/std::max(1.0,rate);
+     }
+     float process(double rate) noexcept {
+-        const double seconds=1.0/std::max(1.0,rate);
+-        const double previousAge=age;age+=seconds;
++        if(rate!=ageSampleRate){ageSampleRate=rate;ageStep=1.0/std::max(1.0,rate);}
++        const double previousAge=age;age+=ageStep;
+         if(previousAge<delay)return value=0.0F;
+         const double p=phase;
+         const double shifted=p+.25;
+@@ -298,6 +300,11 @@
+     // Cache the exact clamped coefficient arguments. No filter state is reset,
+     // no modulation is quantized and no control/audio rate is changed.
+     double previousHz{-1.0},previousQ{-1.0},previousRate{-1.0};
++    bool identicalChannels() const noexcept {
++        return std::memcmp(&ic1[0],&ic1[1],sizeof(double))==0&&
++            std::memcmp(&ic2[0],&ic2[1],sizeof(double))==0;
++    }
++    void copyLeftChannel() noexcept {ic1[1]=ic1[0];ic2[1]=ic2[0];}
+     void set(float hz,double q,double rate) noexcept {
+         const double fc=std::clamp(static_cast<double>(hz),5.0,.45*rate);
+         const double resonance=std::clamp(q,.5,16.0);
+@@ -326,6 +333,11 @@
+     bool enabled{false};
+     double b0{1.0},b1{0.0},b2{0.0},a1{0.0},a2{0.0};
+     std::array<double,2> z1{},z2{};
++    bool identicalChannels() const noexcept {
++        return std::memcmp(&z1[0],&z1[1],sizeof(double))==0&&
++            std::memcmp(&z2[0],&z2[1],sizeof(double))==0;
++    }
++    void copyLeftChannel() noexcept {z1[1]=z1[0];z2[1]=z2[0];}
+ 
+     void configure(bool high,float gainDb,double rate) noexcept {
+         *this=SourceEqualizerShelf{};
+@@ -384,6 +396,7 @@
+     // module that can read a changing audio-rate source. No modulation rate
+     // is reduced and the envelopes/LFO cursors continue to advance normally.
+     bool pitchAudioRate{true},ampAudioRate{true},panAudioRate{true};
++    bool neutralPcmPitch{true};
+     bool outputCacheValid{false};
+     std::uint8_t outputKey{0U};
+     int outputVibratoEdit{-2};
+@@ -394,8 +407,22 @@
+     std::array<float,6> envelopeConfigAms{};
+     std::array<int,3> envelopeConfigEdits{};
+     double envelopeConfigRate{0.0};
++    std::array<float,2> originalFilterHz{},filterCachedBase{},filterCachedOctaves{},filterCachedHz{};
++    std::array<bool,2> filterTransformValid{};
++    int filterCutoffEdit{-2};
++    float filterCutoffEditScale{1.0F};
+ 
+     void invalidateOutputCache() noexcept { outputCacheValid=false; }
++    // Conservative proof, independent of the current output value. A zero
++    // LFO/EG sample is not enough: its next sample may change the read rate.
++    // The per-layer/zone detune is already in the PCM reader's base ratio.
++    bool pcmPitchIsNeutral(const SourceSoundEdits& edits) const noexcept {
++        if(!neutralPcmPitch)return false;
++        // A positive performance Vibrato edit can create pitch depth even
++        // when the original LFO1 depth is zero. Negative edits cannot do so.
++        return !support.pitch||source==nullptr||source->overridden(SourceOscillatorModule::Lfo1)||
++            edits.controller(77)<=64;
++    }
+     double pitchMultiplier() noexcept {
+         const float semis=pitchSemitones;
+         if(semis!=previousPitchSemitones){
+@@ -409,18 +436,22 @@
+         if(source==nullptr)return;
+         support=sourceOscillatorSupport(*source);pitchEnvelope.prepare(true);filterEnvelope.prepare(false);
+         const auto& d=source->dspRaw;
++        if(support.filter)for(unsigned i=0U;i<2U;++i)originalFilterHz[i]=sourceCutoffHz(static_cast<float>(d[28U+15U*i]));
+         const auto audioRate=[](unsigned index) noexcept {return index>=1U&&index<=5U;};
+         const auto activeRoute=[&](unsigned index,unsigned intensity) noexcept {
+             return d[intensity]!=0U&&audioRate(d[index]);
+         };
+         pitchAudioRate=(support.pitch&&activeRoute(0U,1U))||
+             (support.pitchEnvelope&&(d[3U]!=0U||d[5U]!=0U));
++        neutralPcmPitch=(!support.pitch||(d[2U]==10U&&d[1U]==0U&&d[12U]==0U))&&
++            (!support.pitchEnvelope||(d[3U]==0U&&d[5U]==0U));
+         ampAudioRate=support.amplitude&&activeRoute(82U,83U);
+         for(unsigned i=0U;i<2U;++i){
+             if(source->overridden(i==0U?SourceOscillatorModule::Lfo1:SourceOscillatorModule::Lfo2))continue;
+             // Any nonzero LFO term can make the corresponding output change
+             // on every sample, including a modulation of LFO intensity.
+             if(support.pitch&&(d[6U+i]!=0U||d[14U+i]!=0U||d[17U+2U*i]!=0U))pitchAudioRate=true;
++            if(support.pitch&&(d[6U+i]!=0U||d[14U+i]!=0U||d[17U+2U*i]!=0U))neutralPcmPitch=false;
+             if(support.amplitude&&(d[84U+i]!=0U||d[87U+2U*i]!=0U))ampAudioRate=true;
+         }
+         panAudioRate=support.pan&&source->outputRaw[3U]!=0U&&audioRate(source->outputRaw[2U]);
+@@ -498,7 +529,8 @@
+     void release() noexcept {invalidateOutputCache();if(support.pitchEnvelope)pitchEnvelope.release();if(support.filterEnvelope)filterEnvelope.release();}
+ 
+     void tick(const SourceModulationContext& context,const SourceSoundEdits& edits,double rate,
+-              const std::array<float,2>& sharedValues,const std::array<bool,2>& shared) noexcept {
++              const std::array<float,2>& sharedValues,const std::array<bool,2>& shared,
++              const SourceModulationValues* invariantInputs=nullptr) noexcept {
+         if(source==nullptr)return;
+         started=true;
+         const float pitchValue=support.pitchEnvelope?pitchEnvelope.value:context.pitchEnvelope;
+@@ -510,7 +542,7 @@
+             auto controlContext=context;
+             controlContext.pitchEnvelope=pitchValue;controlContext.filterEnvelope=filterValue;
+             controlContext.lfo=lfoValues;
+-            inputs=sourceModulationValues(controlContext);
++            inputs=sourceModulationValues(controlContext,invariantInputs);
+             controlCountdown=kSourceControlStride;configureEnvelopes(edits,rate);
+             for(unsigned i=0U;i<2U;++i)if(support.lfo[i]&&!shared[i])
+                 lfo[i].configure(source->lfoRaw.data()+10U*i,inputs,edits,context.tempoBpm,rate);
+@@ -573,8 +605,14 @@
+         outputVelocityLevelScale=context.velocityLevelScale;outputCacheValid=true;
+         if(support.filter&&control){
+             filterReplacedByTone=context.filterReplacedByTone;
++            const int cutoffEdit=edits.controller(74);
++            if(cutoffEdit!=filterCutoffEdit){
++                filterCutoffEdit=cutoffEdit;
++                filterCutoffEditScale=std::exp2(sourceSoundEditCutoffOctaves(cutoffEdit));
++            }
+             std::array<float,2> cutoff{};
+-            for(unsigned i=0U;i<2U;++i){
++            const unsigned paths=d[20]==0U?1U:2U; // LP24 uses the first cutoff in both sections.
++            for(unsigned i=0U;i<paths;++i){
+                 const unsigned at=28U+15U*i;
+                 float index=static_cast<float>(d[at])+raw(at+1U)*inputs[6U]+raw(at+3U)*inputs[d[at+2U]]+
+                     raw(at+5U)*inputs[d[at+4U]];
+@@ -582,8 +620,13 @@
+                 for(unsigned l=0U;l<2U;++l)if(!source->overridden(l==0U?SourceOscillatorModule::Lfo1:SourceOscillatorModule::Lfo2))
+                     index+=inputs[4U+l]*(raw(at+8U+l)+raw(at+10U+l)*inputs[20U]+raw(at+13U+l)*inputs[d[26U+l]]);
+                 const float base=i==0U&&context.manualCutoffHz>=0.0F?context.manualCutoffHz:
+-                    sourceCutoffHz(static_cast<float>(d[at]))*std::exp2(sourceSoundEditCutoffOctaves(edits.controller(74)));
+-                cutoff[i]=base*std::exp2((index-static_cast<float>(d[at]))*.1F+context.filterExtraOctaves);
++                    originalFilterHz[i]*filterCutoffEditScale;
++                const float octaves=(index-static_cast<float>(d[at]))*.1F+context.filterExtraOctaves;
++                if(!filterTransformValid[i]||base!=filterCachedBase[i]||octaves!=filterCachedOctaves[i]){
++                    filterTransformValid[i]=true;filterCachedBase[i]=base;filterCachedOctaves[i]=octaves;
++                    filterCachedHz[i]=base*std::exp2(octaves);
++                }
++                cutoff[i]=filterCachedHz[i];
+             }
+             const float resonanceBase=context.manualResonance>=0.0F?context.manualResonance:
+                 static_cast<float>(d[22])/99.0F+sourceSoundEditResonance(edits.controller(71));
+@@ -597,12 +640,28 @@
+     void processFilter(float& left,float& right) noexcept {
+         if(source==nullptr||!support.filter||filterReplacedByTone)return;
+         const bool highPass=source->dspRaw[20]==1U;
++        // A mono carrier starts with identical histories in both channels.
++        // Evaluate their identical recurrences once, then retain both exact
++        // histories. Divergent stereo input/history always uses both paths.
++        // Bit comparison also preserves signed-zero behavior.
++        if(std::memcmp(&left,&right,sizeof(float))==0&&filterA.identicalChannels()&&filterB.identicalChannels()){
++            left=right=filterB.process(filterA.process(left*filterTrim,0U,false),0U,highPass);
++            filterA.copyLeftChannel();filterB.copyLeftChannel();return;
++        }
+         left=filterB.process(filterA.process(left*filterTrim,0U,false),0U,highPass);
+         right=filterB.process(filterA.process(right*filterTrim,1U,false),1U,highPass);
+     }
+ 
+     void processEqualizer(float& left,float& right) noexcept {
+         if(equalizerTrim==1.0F&&!equalizerLow.enabled&&!equalizerHigh.enabled)return;
++        if(std::memcmp(&left,&right,sizeof(float))==0&&
++           (!equalizerLow.enabled||equalizerLow.identicalChannels())&&
++           (!equalizerHigh.enabled||equalizerHigh.identicalChannels())){
++            left=right=equalizerHigh.process(equalizerLow.process(left*equalizerTrim,0U),0U);
++            if(equalizerLow.enabled)equalizerLow.copyLeftChannel();
++            if(equalizerHigh.enabled)equalizerHigh.copyLeftChannel();
++            return;
++        }
+         left=equalizerHigh.process(equalizerLow.process(left*equalizerTrim,0U),0U);
+         right=equalizerHigh.process(equalizerLow.process(right*equalizerTrim,1U),1U);
+     }
+--- a/silveton_pro_payload/core/src/sampler/SamplerEngine.cpp
++++ b/silveton_pro_payload/core/src/sampler/SamplerEngine.cpp
+@@ -2004,6 +2004,7 @@
+     std::vector<std::thread> workers;
+     std::mutex wake;
+     std::condition_variable bell;
++    unsigned startedWorkers{0U}; // guarded by wake; names/placement published before start returns
+     std::atomic<unsigned> job{0U};         // even = closed, odd = published chunk
+     std::atomic<int> next{0};              // the next bus nobody has taken
+     std::atomic<int> left{0};              // buses not finished yet
+@@ -2051,6 +2052,11 @@
+ 
+     void run(const int index) noexcept {
+         placeThread(index);
++        {
++            std::lock_guard<std::mutex> lock(wake);
++            ++startedWorkers;
++        }
++        bell.notify_all();
+         auto nextPolicyCheck = std::chrono::steady_clock::time_point{};
+         const unsigned readyBit = 1U << static_cast<unsigned>(index);
+         unsigned seen = job.load(std::memory_order_seq_cst);
+@@ -2202,12 +2208,26 @@
+     }
+ 
+     void start(int workerCount) {
++        // Control thread only, with every sharing audio callback stopped.
++        // Android publishes its PCM writer after this returns; its root helper
++        // must already be able to find every worker by its final thread name.
+         stop();
++        { std::lock_guard<std::mutex> lock(wake); startedWorkers = 0U; }
+         quit.store(false, std::memory_order_relaxed);
+         realtimeReady.store(0U, std::memory_order_relaxed);
+         requiredReady = workerCount > 0 ? (1U << static_cast<unsigned>(workerCount)) - 1U : 0U;
+-        workers.reserve(static_cast<std::size_t>(std::max(0, workerCount)));
+-        for (int i = 0; i < workerCount; ++i) workers.emplace_back([this, i]() noexcept { run(i); });
++        try {
++            workers.reserve(static_cast<std::size_t>(std::max(0, workerCount)));
++            for (int i = 0; i < workerCount; ++i) workers.emplace_back([this, i]() noexcept { run(i); });
++        } catch (...) {
++            // A partial pool is joined without waiting for uncreated workers.
++            // Keep the existing serial render path available if creation fails.
++            stop();
++            requiredReady = 0U;
++            return;
++        }
++        std::unique_lock<std::mutex> lock(wake);
++        bell.wait(lock, [this] { return startedWorkers == workers.size(); });
+     }
+ 
+     void stop() noexcept {
+@@ -2217,6 +2237,7 @@
+         bell.notify_all();
+         for (auto& t : workers) if (t.joinable()) t.join();
+         workers.clear();
++        { std::lock_guard<std::mutex> lock(wake); startedWorkers = 0U; }
+         realtimeReady.store(0U, std::memory_order_relaxed);
+         requiredReady = 0U;
+         quit.store(false, std::memory_order_relaxed);
+@@ -2595,7 +2616,7 @@
+     double sampleRate{48000.0};
+     std::uint32_t maxBlock{512U};
+     std::shared_ptr<const WaveTableMap> waveMap;   // SILVETON_TRANSWAVE_V1 (audio thread)
+-    // 128 playable voices + spare tail slots for 4 ms takeover fades.
++    // Every sample layer owns a playable voice; takeover tails are separate.
+     std::array<Voice, static_cast<std::size_t>(kMaxVoices) + SamplerEngine::kTakeoverTailVoices> voices{};
+     // Delay history follows its voice into a takeover tail. Resetting a note
+     // only resets its valid-frame count, even when PWM is enabled mid-note.
+@@ -2655,6 +2676,10 @@
+     std::array<std::array<std::uint8_t, 128>, 16> tercaRefs{};     // harmony refcount
+     std::uint64_t voiceAge{0U};
+     std::uint64_t lastRenderedAge{0U};
++    // Resume the free-slot search between sibling layers of one attack.
++    // A different attack restarts at zero, retaining the usual voice order.
++    std::uint64_t allocationAttackAge{0U};
++    std::size_t nextFreeVoice{0U};
+     double pressureSeconds{}, recoverySeconds{};
+     unsigned realtimeCapacity{kMaxVoices};
+     bool urgentPedalPressure{};
+@@ -2741,6 +2766,8 @@
+     std::array<float, kPartCount> evenDecayApplied{};
+    // Allocate SOLO voices once, outside the audio callback.
+     std::array<solo::Voice, kMaxVoices + 32> soloPool{};
++    static_assert(32U >= SamplerEngine::kTakeoverTailVoices,
++        "SOLO storage must cover all playable and takeover voice slots");
+     // Legacy file metadata publication; not used as an audio source.
+     std::shared_ptr<const model::LearnedModels> models;
+     std::array<std::array<SoundBusState, kSoundsPerUpper>, kPartCount> soundBus{};
+@@ -2767,6 +2794,8 @@
+     // same order as the voice list, so the adding order inside a bus never changes), plus the
+     // cores that share the work. threadsWanted 1 = everything on one core, as before.
+     static constexpr int kBusCount = kPartCount * kSoundsPerUpper;
++    static_assert(kBusCount <= static_cast<int>(std::numeric_limits<std::uint8_t>::max()) + 1,
++        "Sound bus identifiers must fit their eight-bit dispatch indices");
+     std::array<std::array<std::uint16_t, kMaxVoices + static_cast<int>(SamplerEngine::kTakeoverTailVoices)>, kBusCount> busVoices{};
+     // Each voice in a busy sample program can render independently. Keep its
+     // pre-pan samples so the final multiply/add retains the serial mix order.
+@@ -2788,7 +2817,7 @@
+     // Serial engines on the same audio callback can reuse one helper team.
+     // No pool ownership changes or shared_ptr copies occur inside render().
+     std::shared_ptr<SilvetonRenderPool> pool{std::make_shared<SilvetonRenderPool>()};
+-    // SILVETON_VOICE_CEILING_V1: how many notes may sound at once (8...128)
++    // Explicit oscillator-voice ceiling; default is the full allocated pool.
+     std::atomic<int> voiceCeiling{kMaxVoices};
+     std::atomic<bool> channelMixEnabled{false};
+     std::atomic<bool> keyboardControllerFallback{false};
+@@ -2859,6 +2888,7 @@
+         selectedProgramAddresses.fill(0xFFFFFFFFU);
+         selectedProgramRevisions.fill(0);
+         voiceAge = lastRenderedAge = 0U;
++        allocationAttackAge = 0U; nextFreeVoice = 0U;
+         resetRealtimePressure();
+         peakL = peakR = limiterGrDb = 0.0F;
+         for (auto& ch : tercaKey) ch.fill(-1);
+@@ -3403,11 +3433,31 @@
+     const bool unrestricted=ceiling==kPlayable && impl.realtimeCapacity>=kPlayable;
+     SamplerEngine::Impl::Voice* firstFree = nullptr;
+     std::size_t sounding = 0;
+-    for (std::size_t i = 0; i < kPlayable; ++i) {
+-        auto& v = impl.voices[i];
+-        if (v.active) ++sounding;
+-        else if (unrestricted) return &v;
+-        else if (!firstFree) firstFree = &v;
++    if (unrestricted) {
++        if (impl.allocationAttackAge != firstNewAge) {
++            impl.allocationAttackAge = firstNewAge;
++            impl.nextFreeVoice = 0U;
++        }
++        const auto start = std::min(impl.nextFreeVoice, kPlayable);
++        for (std::size_t i = start; i < kPlayable; ++i) {
++            if (impl.voices[i].active) continue;
++            impl.nextFreeVoice = i + 1U;
++            return &impl.voices[i];
++        }
++        // A choke can retire a delayed voice behind the cursor. Recheck that
++        // bounded prefix before treating the pool as full or choosing a victim.
++        for (std::size_t i = 0U; i < start; ++i) {
++            if (impl.voices[i].active) continue;
++            impl.nextFreeVoice = i + 1U;
++            return &impl.voices[i];
++        }
++        sounding = kPlayable;
++    } else {
++        for (std::size_t i = 0; i < kPlayable; ++i) {
++            auto& v = impl.voices[i];
++            if (v.active) ++sounding;
++            else if (!firstFree) firstFree = &v;
++        }
+     }
+     const bool belowHardLimit = sounding < ceiling;
+     if (belowHardLimit && sounding < impl.realtimeCapacity) return firstFree;
+@@ -3565,17 +3615,22 @@
+     static constexpr LiveDrumKey neutral{};
+     return upper.liveDrumKeys?(*upper.liveDrumKeys)[key]:neutral;
+ }
+-SourceSoundEdits sourceEditsFor(const UpperPart& upper,const SamplerEngine::Impl::ChannelState& channel,std::uint8_t portamentoOverride=0U) noexcept {
++SourceSoundEdits sourceEditsFor(const UpperPart& upper,const SamplerEngine::Impl::ChannelState& channel,std::uint8_t portamentoOverride=0U,bool manualTrackEdits=false) noexcept {
+     auto result=upper.sourceSoundEdits;
+-    for(unsigned i=0U;i<8U;++i)if((channel.sourceEditTouched&(1U<<i))!=0U)result.raw[i]=channel.sourceSoundEdits.raw[i];
+-    if((channel.sourceEditTouched&256U)!=0U&&!(portamentoOverride&1U))result.portamentoTimeRaw=channel.sourceSoundEdits.portamentoTimeRaw;
+-    if((channel.sourceEditTouched&512U)!=0U&&!(portamentoOverride&2U))result.portamentoOnRaw=channel.sourceSoundEdits.portamentoOnRaw;
++    // Style channel state contains only explicit manual edits; -1 follows the
++    // source MIDI. Keyboard state instead contains the recalled defaults, so
++    // ordered live MIDI must continue to override those defaults.
++    for(unsigned i=0U;i<8U;++i)
++        if((channel.sourceEditTouched&(1U<<i))!=0U&&(!manualTrackEdits||result.raw[i]<0))
++            result.raw[i]=channel.sourceSoundEdits.raw[i];
++    if((channel.sourceEditTouched&256U)!=0U&&!(portamentoOverride&1U)&&(!manualTrackEdits||result.portamentoTimeRaw<0))result.portamentoTimeRaw=channel.sourceSoundEdits.portamentoTimeRaw;
++    if((channel.sourceEditTouched&512U)!=0U&&!(portamentoOverride&2U)&&(!manualTrackEdits||result.portamentoOnRaw<0))result.portamentoOnRaw=channel.sourceSoundEdits.portamentoOnRaw;
+     return result;
+ }
+ void captureSourceControls(SamplerEngine::Impl& impl,SamplerEngine::Impl::Voice& voice) noexcept {
+     if(voice.upper==nullptr)return;
+     voice.sourceControls=impl.channels[voice.channel&15U];
+-    voice.sourceEdits=sourceEditsFor(*voice.upper,voice.sourceControls,impl.keyboardPortamentoOverride[static_cast<std::size_t>(std::clamp(voice.upperIndex,0,kPartCount-1))]);
++    voice.sourceEdits=sourceEditsFor(*voice.upper,voice.sourceControls,impl.keyboardPortamentoOverride[static_cast<std::size_t>(std::clamp(voice.upperIndex,0,kPartCount-1))],impl.channelMixEnabled.load(std::memory_order_relaxed));
+     voice.sourceTempoBpm=impl.sourceTempoBpm;
+ }
+ SourceModulationContext sourceContext(const SamplerEngine::Impl& impl,const SamplerEngine::Impl::Voice& voice,
+@@ -4422,7 +4477,7 @@
+     // An explicit performance setting wins, including an explicit Off. Saved
+     // source flags remain intact so recalling the original setup can inherit.
+     if(!upper.sourcePortamentoInherit||portamentoSecFor(upper)>0.0F)return 0.0F;
+-    const auto edits=sourceEditsFor(upper,impl.channels[upper.midiChannel&15U],impl.keyboardPortamentoOverride[static_cast<std::size_t>(ui)]);
++    const auto edits=sourceEditsFor(upper,impl.channels[upper.midiChannel&15U],impl.keyboardPortamentoOverride[static_cast<std::size_t>(ui)],impl.channelMixEnabled.load(std::memory_order_relaxed));
+     // Explicit CC5 / CC65 take precedence independently. Missing values
+     // inherit the selected Sound, also for layers with neutral envelopes.
+     return sourcePortamentoPlaybackSeconds(layer.sourcePortamento,edits,previousKeyHeld);
+--- a/silveton_pro_payload/core/src/sampler/SamplerPcmRender.inc
++++ b/silveton_pro_payload/core/src/sampler/SamplerPcmRender.inc
+@@ -159,12 +159,14 @@
+         const bool sourceDspActive=v.sourceOscillator.source!=nullptr||
+             (v.ampEnv.sourceEnabled&&!v.ampEnv.blockSourceEg);
+         SourceModulationContext sourceInputs{};
++        SourceModulationValues sourceControlInputs{};
+         if(sourceDspActive){
+             sourceInputs=sourceContext(*impl_,v,current->global);
+             if(routeActive(ModDestination::FilterCutoffOctaves))sourceInputs.filterExtraOctaves+=
+                 controllerAmount(*v.upper,ch,ModDestination::FilterCutoffOctaves,impl_->aftertouchInputEnabled);
+             if(routeActive(ModDestination::FilterResonance))sourceInputs.resonanceExtra+=
+                 controllerAmount(*v.upper,ch,ModDestination::FilterResonance,impl_->aftertouchInputEnabled);
++            sourceControlInputs=sourceModulationValues(sourceInputs);
+         }
+         const auto* sharedLfo=sourceDspActive&&v.sourceLfoSlot>=0?&impl_->sourceLfoSlots[static_cast<std::size_t>(v.sourceLfoSlot)]:nullptr;
+         const std::array<bool,2> sourceShared=sharedLfo!=nullptr?sharedLfo->shared:std::array<bool,2>{};
+@@ -383,7 +385,7 @@
+         if(safeRun && sample.channels==1 && ipol.quality()==InterpolationQuality::Studio &&
+            !reverse && !waveOn && !v.so && !v.sampleEnded && !v.pitchGliding &&
+            !subOn && v.position>=0.0 && step>0.0 && v.endFrame==0.0 &&
+-           !v.sourceOscillator.support.pitch && !v.sourceOscillator.support.pitchEnvelope &&
++           v.sourceOscillator.pcmPitchIsNeutral(v.sourceEdits) &&
+            v.sourceOscillator.pitchSemitones==0.0F){
+             double cursor=v.position;
+             processedPcm=monoSamples(startAt,cursor);
+@@ -401,12 +403,12 @@
+                 sourceInputs.lfo={lfo1,lfo2};
+                 const std::array<float,2> sharedValues=sharedLfo!=nullptr?
+                     std::array<float,2>{{sharedLfo->output[0][i],sharedLfo->output[1][i]}}:std::array<float,2>{};
+-                v.sourceOscillator.tick(sourceInputs,v.sourceEdits,impl_->sampleRate,sharedValues,sourceShared);
++                v.sourceOscillator.tick(sourceInputs,v.sourceEdits,impl_->sampleRate,sharedValues,sourceShared,&sourceControlInputs);
+                 const bool sourceControl=v.sourceAmpControlCountdown==0U;
+                 if(sourceControl){
+                     v.sourceAmpControlCountdown=kSourceControlStride;
+                     if(v.ampEnv.sourceEnabled){
+-                        const auto modulation=v.sourceOscillator.source!=nullptr?v.sourceOscillator.inputs:sourceModulationValues(sourceInputs);
++                        const auto modulation=v.sourceOscillator.source!=nullptr?v.sourceOscillator.inputs:sourceModulationValues(sourceInputs,&sourceControlInputs);
+                         v.ampEnv.source.rekey(v.layer->sourceAmpEnvelope,v.sourceKey,v.sourceVelocity,&modulation);
+                         auto sourceTone=voiceTone(v,stC,*v.upper);
+                         const auto* layer=layerOf(*v.upper,v.soundIndex);
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/DenseHeldChordCapacityTests.cpp
+@@ -0,0 +1,145 @@
++#include "silveton/sampler/SamplerEngine.h"
++#include "silveton/sampler/PerformanceDiagnostics.h"
++
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <new>
++
++using namespace silveton::sampler;
++namespace {
++thread_local bool inAudio = false;
++thread_local unsigned audioAllocations = 0, audioFrees = 0;
++void need(bool ok, const char* message) {
++    if (!ok) { std::fprintf(stderr, "FAIL dense held chord: %s\n", message); std::abort(); }
++}
++}
++void* operator new(std::size_t size) {
++    if (inAudio) ++audioAllocations;
++    if (auto* p = std::malloc(size ? size : 1U)) return p;
++    throw std::bad_alloc();
++}
++void* operator new[](std::size_t size) { return ::operator new(size); }
++void operator delete(void* p) noexcept { if (inAudio && p) ++audioFrees; std::free(p); }
++void operator delete[](void* p) noexcept { ::operator delete(p); }
++void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
++void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
++
++namespace {
++constexpr std::uint32_t frames = 96U;
++constexpr double rate = 96000.0;
++constexpr double period = frames / rate;
++using Audio = std::array<float, frames * 2U>;
++struct Victims { unsigned total{}, held{}; };
++void observe(void* owner, int, int, int, bool held, bool, bool) noexcept {
++    auto& result = *static_cast<Victims*>(owner); ++result.total; result.held += held ? 1U : 0U;
++}
++std::shared_ptr<EngineState> graph(const std::array<unsigned,3>& counts) {
++    auto sample = std::make_shared<SampleData>();
++    sample->sampleRate = static_cast<unsigned>(rate); sample->channels = 1U;
++    sample->rootKey = 60U; sample->totalFrames = 512U;
++    sample->interleaved.assign(512U, .0002F);
++    sample->loop = {true, 0U, 512U, 0U};
++    auto multi = std::make_shared<Multisample>();
++    SampleZone zone{}; zone.sample = sample; zone.rootKey = 60U; zone.nonTranspose = true;
++    multi->zones.push_back(zone);
++    auto state = std::make_shared<EngineState>();
++    for (int i = 0; i < kPartCount; ++i) state->combi.part(i).enabled = false;
++    for (std::size_t part = 0; part < counts.size(); ++part) {
++        if (!counts[part]) continue;
++        auto program = std::make_shared<Program>();
++        for (unsigned n = 0; n < counts[part]; ++n) {
++            ProgramLayer layer{}; layer.multisample = multi;
++            layer.filter.mode = FilterMode::Bypass; layer.ampEnvelope = {.001F,0.F,1.F,.004F};
++            layer.levelDb = -static_cast<float>(n % 5U); // retain independent layer gains
++            program->layers.push_back(layer);
++        }
++        auto& upper = state->combi.part(static_cast<int>(part));
++        upper.enabled = true; upper.midiChannel = 0; upper.breathEnabled = false;
++        upper.damperEnabled = true; upper.program = program; upper.levelDb = 0.F;
++    }
++    state->global.masterGainDb = 0.F; state->global.limiterEnabled = false;
++    return state;
++}
++void render(SamplerEngine& engine, Audio& output) {
++    const auto allocations = audioAllocations, frees = audioFrees;
++    inAudio = true; engine.render(output.data(), frames); inAudio = false;
++    need(audioAllocations == allocations && audioFrees == frees, "allocation or destruction in render");
++    for (float value : output) need(std::isfinite(value), "non-finite sample");
++}
++void on(SamplerEngine& engine, unsigned key) { need(engine.postNoteOn(0, key, 100), "note-on queue"); }
++void off(SamplerEngine& engine, unsigned key) { need(engine.postNoteOff(0, key), "note-off queue"); }
++void repeatedRender(SamplerEngine& engine, unsigned blocks) {
++    Audio output{}; for (unsigned n = 0; n < blocks; ++n) render(engine, output);
++}
++void denseFirstChord(const std::array<unsigned,3>& counts, int threads) {
++    const unsigned layers = counts[0] + counts[1] + counts[2];
++    SamplerEngine dense, reference;
++    dense.prepare(rate,frames); reference.prepare(rate,frames);
++    dense.setRenderThreads(threads); reference.setRenderThreads(1);
++    auto state = graph(counts); dense.setState(state); reference.setState(state);
++    Audio actual{}, oneKey{}; render(dense,actual); render(reference,oneKey);
++    Victims victims; diagnostics::voiceObserver = {&victims,observe};
++    for (unsigned note = 0; note < 6U; ++note) on(dense,48U+note);
++    on(reference,48U);
++    double peak = 0.0, difference = 0.0;
++    for (unsigned block = 0; block < 24U; ++block) {
++        render(dense,actual); render(reference,oneKey);
++        need(dense.activeVoiceCount() == 6U * layers, "a held layer was lost from the first chord");
++        need(reference.activeVoiceCount() == layers, "reference layer count");
++        for (std::size_t frame = 0; frame < actual.size(); ++frame) {
++            const double expected = 6.0 * oneKey[frame];
++            peak = std::max(peak,std::abs(expected));
++            difference = std::max(difference,std::abs(double(actual[frame])-expected));
++        }
++        // CPU pressure alone must not silence any of the physical held keys.
++        dense.accountRealtimePeriod(period * 2.0,frames);
++    }
++    need(victims.total == 0U && victims.held == 0U, "a first-chord layer was stolen");
++    need(peak > .001 && difference < 2.0e-6, "dense audio did not retain the six-key layer sum/gain");
++    for (unsigned note = 0; note < 6U; ++note) {
++        off(dense,48U+note); repeatedRender(dense,64U);
++        need(dense.activeVoiceCount() == (5U-note) * layers, "note-off did not release exactly its own layers");
++    }
++    diagnostics::voiceObserver = {};
++    std::printf("PASS %u layers x 6 keys = %u voices, %d requested render threads, held steals 0, audio delta %.9g\n",
++        layers,6U*layers,threads,difference);
++}
++void fullPoolGroupAndPressure() {
++    SamplerEngine engine; engine.prepare(rate,frames); engine.setState(graph({64U,0U,0U}));
++    Audio output{}; render(engine,output);
++    for (unsigned note = 0; note < 8U; ++note) on(engine,40U+note);
++    repeatedRender(engine,16U);
++    need(engine.activeVoiceCount() == 512U, "full pool did not retain all 512 layers");
++    on(engine,60U); repeatedRender(engine,16U);
++    need(engine.activeVoiceCount() == 512U, "full-pool takeover did not retain complete 64-layer attacks");
++    for (unsigned note = 0; note < 8U; ++note) off(engine,40U+note);
++    repeatedRender(engine,64U);
++    need(engine.activeVoiceCount() == 64U, "new attack lost layers during full-pool takeover");
++    off(engine,60U); repeatedRender(engine,64U);
++    need(engine.activeVoiceCount() == 0U, "takeover left stuck voices");
++
++    need(engine.postControlChange(0,64,127), "pedal-on queue");
++    for (unsigned note = 0; note < 6U; ++note) on(engine,48U+note);
++    repeatedRender(engine,20U);
++    for (unsigned note = 0; note < 4U; ++note) off(engine,48U+note);
++    for (unsigned block = 0; block < 160U; ++block) {
++        render(engine,output); engine.accountRealtimePeriod(period * 1.1,frames);
++        const auto count = engine.activeVoiceCount();
++        need(count >= 128U && count % 64U == 0U, "pressure split a held/tail layer group");
++    }
++    need(engine.activeVoiceCount() == 128U, "pressure failed to retire old pedal groups");
++    need(engine.postControlChange(0,64,0), "pedal-off queue");
++    off(engine,52U); off(engine,53U); repeatedRender(engine,64U);
++    need(engine.activeVoiceCount() == 0U, "pedal release left voices");
++    std::puts("PASS full-pool coherent takeover and released-tail pressure guard");
++}
++}
++int main() {
++    static_assert(kMaxVoices >= 384, "Dense six-key blend requires preallocated voice capacity");
++    denseFirstChord({20U,13U,12U},1);
++    denseFirstChord({64U,0U,0U},1);
++    denseFirstChord({64U,0U,0U},3);
++    fullPoolGroupAndPressure();
++}
+--- a/silveton_pro_payload/core/tests/LayeredPolyphonyTests.cpp
++++ b/silveton_pro_payload/core/tests/LayeredPolyphonyTests.cpp
+@@ -40,7 +40,8 @@
+     assert(e.postControlChange(0,64,127));for(int k=60;k<68;++k){on(e,k,64);off(e,k);}render(e,30);expect(e,96,"96 legitimate layered oscillators under sustain");
+     assert(e.postControlChange(0,64,0));render(e,30);expect(e,0,"damper releases all 96 oscillators");
+ }
+-void realCapacity(){SamplerEngine e;e.prepare(48000,96);e.setState(layered(12));e.setVoiceCeiling(kMaxVoices);
++void realCapacity(){SamplerEngine e;e.prepare(48000,96);e.setState(layered(12));e.setVoiceCeiling(128);
++    assert(e.voiceCeiling()==128); // Keep the original 128-voice saturation schedule.
+     for(int k=40;k<50;++k){on(e,k,100);render(e,4);}expect(e,120,"ten complete twelve-layer attacks");
+     on(e,60,110);render(e,20);expect(e,120,"twelve-layer takeover at real capacity");
+     for(int k=40;k<50;++k)off(e,k);render(e,40);expect(e,12,"new twelve-layer note stays complete");
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/RenderWorkerStartupTests.cpp
+@@ -0,0 +1,87 @@
++#include "silveton/sampler/SamplerEngine.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <pthread.h>
++#include <thread>
++
++// Linux regression: link with -Wl,--wrap=pthread_setname_np. Delay the final
++// helper before naming it, exactly where a one-shot Android /proc sweep could
++// miss it. This tests startup publication, not host FIFO privileges.
++namespace {
++std::mutex namingMutex;
++std::condition_variable namingChanged;
++bool blockLast = true, lastEntered = false, releaseLast = false, returned = false;
++std::array<pthread_t, 3> handles{};
++std::atomic<unsigned> namedMask{0U};
++void need(bool valid, const char* message) {
++    if (!valid) { std::fprintf(stderr, "FAIL %s\n", message); std::abort(); }
++}
++void checkNames() {
++    need(namedMask.load(std::memory_order_acquire) == 7U, "startup returned before all workers were named");
++    for (unsigned i = 0; i < handles.size(); ++i) {
++        char actual[16]{}, expected[16]{};
++        std::snprintf(expected, sizeof(expected), "SilvRender%u", i);
++        need(pthread_getname_np(handles[i], actual, sizeof(actual)) == 0 && std::strcmp(actual, expected) == 0,
++             "worker thread name is not observable after startup");
++    }
++}
++}
++
++extern "C" int __real_pthread_setname_np(pthread_t, const char*);
++extern "C" int __wrap_pthread_setname_np(pthread_t thread, const char* name) {
++    if (std::strncmp(name, "SilvRender", 10) != 0 || name[10] < '0' || name[10] > '2' || name[11] != '\0')
++        return __real_pthread_setname_np(thread, name);
++    const unsigned index = static_cast<unsigned>(name[10] - '0');
++    if (index == 2U) {
++        std::unique_lock<std::mutex> lock(namingMutex);
++        if (blockLast) {
++            lastEntered = true;
++            namingChanged.notify_all();
++            namingChanged.wait(lock, [] { return releaseLast; });
++        }
++    }
++    const int result = __real_pthread_setname_np(thread, name);
++    if (result == 0) {
++        handles[index] = thread;
++        namedMask.fetch_or(1U << index, std::memory_order_release);
++    }
++    return result;
++}
++
++int main() {
++    using namespace std::chrono_literals;
++    silveton::sampler::SamplerEngine engine;
++    std::thread starter([&] {
++        engine.setRenderThreads(4);
++        { std::lock_guard<std::mutex> lock(namingMutex); returned = true; }
++        namingChanged.notify_all();
++    });
++    {
++        std::unique_lock<std::mutex> lock(namingMutex);
++        need(namingChanged.wait_for(lock, 2s, [] { return lastEntered; }), "last worker did not reach naming");
++        const bool returnedEarly = namingChanged.wait_for(lock, 20ms, [] { return returned; });
++        releaseLast = true;
++        lock.unlock();
++        namingChanged.notify_all();
++        starter.join();
++        need(!returnedEarly, "startup exposed the writer before the final helper name");
++    }
++    checkNames();
++    engine.setRenderThreads(1);
++    {
++        std::lock_guard<std::mutex> lock(namingMutex);
++        blockLast = false;
++    }
++    namedMask.store(0U, std::memory_order_release);
++    engine.setRenderThreads(4);
++    checkNames();
++    engine.setRenderThreads(1);
++    std::puts("PASS all three helper names published before startup returns; stop/restart resets barrier");
++}
+--- a/silveton_pro_payload/core/tests/SamplerTests.cpp
++++ b/silveton_pro_payload/core/tests/SamplerTests.cpp
+@@ -1846,6 +1846,8 @@
+     prog->layers[0].ampEnvelope={0.01F,0.01F,1.0F,0.02F};
+     auto quiet=std::make_shared<EngineState>(*st); quiet->combi.uppers[0].levelDb=-40.0F;
+     SamplerEngine e; e.prepare(96000.0,96U); e.setState(quiet);
++    e.setVoiceCeiling(128);
++    assert(e.voiceCeiling()==128);
+     for(int k=0;k<128;++k) assert(e.postNoteOn(0U,static_cast<std::uint8_t>(k),127U));
+     std::vector<float> out(96U*2U);
+     for(int b=0;b<30;++b) e.render(out.data(),96U);
+@@ -3023,19 +3025,26 @@
+ // (a released note), never a held one, and nothing clicks.
+ void testVoiceGuardQuietestStops() {
+     auto st=makeToneState(UpperVoiceMode::Poly); st->combi.uppers[0].toneReleaseMs=3000.0F;
++    auto program=std::const_pointer_cast<Program>(st->combi.uppers[0].program);
++    program->layers.push_back(program->layers.front());
+     SamplerEngine e; e.prepare(96000.0,96U); e.setState(st);
+-    for(int k=0;k<64;++k) { e.postNoteOn(0U,static_cast<std::uint8_t>(30+k),100U); }
++    e.setVoiceCeiling(128);
++    assert(e.voiceCeiling()==128);
++    // Disjoint pitches isolate capacity stealing from same-key retrigger
++    // retirement. Each of the 32 keys owns two independent layer voices.
++    for(int k=0;k<32;++k) { e.postNoteOn(0U,static_cast<std::uint8_t>(30+k),100U); }
+     renderLeft(e,10);
+-    for(int k=0;k<64;++k) { e.postNoteOff(0U,static_cast<std::uint8_t>(30+k)); }   // 64 released (ringing)
++    for(int k=0;k<32;++k) { e.postNoteOff(0U,static_cast<std::uint8_t>(30+k)); }   // 64 released voices (ringing)
+     renderLeft(e,200);   // they decay for 200 ms
+-    for(int k=0;k<64;++k) { e.postNoteOn(0U,static_cast<std::uint8_t>(30+k),100U); }   // 64 held
++    for(int k=0;k<32;++k) { e.postNoteOn(0U,static_cast<std::uint8_t>(62+k),100U); }   // 64 held voices
+     renderLeft(e,10);
+     assert(e.activeVoiceCount()==128U);
++    VoiceActivity activity{};
++    (void)e.pollVoiceActivity(activity);
+     e.postNoteOn(0U,100U,100U); renderLeft(e,2);
+-    // the 64 held notes are all still held
+-    const auto m=e.meters(); (void)m;
+-    int held=0; for(int k=0;k<64;++k) { e.postNoteOff(0U,static_cast<std::uint8_t>(30+k)); }
+-    (void)held;
++    assert(e.pollVoiceActivity(activity));
++    assert(activity.channels[0].held==66U); // All 64 old held voices plus both incoming layers.
++    for(int k=0;k<32;++k) { e.postNoteOff(0U,static_cast<std::uint8_t>(62+k)); }
+     renderLeft(e,1);
+     assert(e.activeVoiceCount()<=128U);
+ }
+@@ -3308,7 +3317,7 @@
+     assert(all.activeVoiceCount()>16U);                         // without a ceiling they really do pile up
+ 
+     // the ceiling can be moved while playing and is kept inside its limits
+-    low.setVoiceCeiling(1000); assert(low.voiceCeiling()==128);
++    low.setVoiceCeiling(1000); assert(low.voiceCeiling()==kMaxVoices);
+     low.setVoiceCeiling(0);    assert(low.voiceCeiling()==8);
+ }
+ 
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/SourcePcmFastPathTests.cpp
+@@ -0,0 +1,257 @@
++#include "silveton/sampler/SourceOscillatorRuntime.h"
++#include "silveton/sampler/SamplerEngine.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using namespace silveton::sampler;
++namespace {
++void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
++
++std::shared_ptr<SourceOscillatorDsp> profile(bool dynamic=false){
++    auto p=std::make_shared<SourceOscillatorDsp>();
++    p->resourceVersion=2;p->layoutCorroborated=true;
++    auto& d=p->dspRaw;
++    d[2]=10;d[21]=99;d[28]=60;d[43]=55;d[78]=127;d[80]=127;
++    p->amplitudeEnvelopeRaw[2]=99;p->amplitudeEnvelopeRaw[4]=99;
++    p->amplitudeEnvelopeRaw[6]=99;p->amplitudeEnvelopeRaw[20]=127;
++    p->outputRawPresent=true;p->outputRaw[1]=64;
++    p->lfoRaw[0]=6;p->lfoRaw[1]=55;p->lfoRaw[10]=6;p->lfoRaw[11]=48;
++    if(dynamic){
++        d[0]=3;d[1]=35;d[6]=22;d[7]=12;d[14]=20;d[16]=19;d[17]=18;
++        p->pitchEnvelopePresent=true;
++        p->pitchEnvelopeRaw={{20,20,0,30,24,240,3,10,4,10,17,8,5,5}};
++        d[3]=30;d[4]=17;d[5]=20;
++        d[20]=1;d[22]=20;d[23]=17;d[24]=12;
++        d[58]=0;d[59]=20;d[60]=40;d[61]=30;d[62]=10;d[63]=20;d[64]=0;d[65]=30;d[66]=246;
++        d[67]=85;d[68]=85;d[69]=21;d[70]=3;d[71]=10;d[72]=4;d[73]=8;d[74]=5;d[75]=10;
++        d[81]=30;d[82]=4;d[83]=16;d[84]=15;d[85]=6;d[86]=17;d[87]=12;d[88]=19;d[89]=17;
++        p->outputRaw[2]=5;p->outputRaw[3]=16;
++        p->lfoRaw[6]=17;p->lfoRaw[7]=10;p->lfoRaw[8]=4;p->lfoRaw[9]=5;
++        p->lfoRaw[16]=3;p->lfoRaw[17]=8;p->lfoRaw[18]=19;p->lfoRaw[19]=10;
++        p->equalizerPresent=true;p->equalizerRaw={{1,99,6,0,0,250}};
++    }
++    check(p->framingValid(),"Source fixture framing");
++    return p;
++}
++
++#ifndef SILVETON_TEST_BASELINE
++void neutralPitchProof(){
++    SourceSoundEdits edits;
++    const auto accepted=[&](const std::shared_ptr<SourceOscillatorDsp>& p){
++        SourceOscillatorRuntime r;r.prepare(p.get(),123,0);
++        return r.pcmPitchIsNeutral(edits);
++    };
++    auto p=profile();check(accepted(p),"Neutral source Pitch is eligible");
++    edits.setController(77,63);check(accepted(p),"Negative Vibrato offset cannot create depth");
++    edits.setController(77,64);check(accepted(p),"Neutral Vibrato offset remains eligible");
++    edits.setController(77,65);check(!accepted(p),"Positive Vibrato offset can create moving pitch");
++    p->manualOverrideMask=static_cast<std::uint16_t>(SourceOscillatorModule::Lfo1);
++    check(accepted(p),"An explicitly replaced LFO1 does not consume original Vibrato depth");
++    edits={};
++    for(unsigned at:{1U,2U,6U,7U,12U,14U,15U,17U,19U}){
++        p=profile();p->dspRaw[at]=at==2U?9U:1U;
++        check(!accepted(p),"Nonzero source Pitch term retains scalar rendering");
++    }
++    p=profile();p->pitchEnvelopePresent=true;p->dspRaw[3]=1;
++    check(!accepted(p),"Pitch EG must not use a zero instantaneous value as proof");
++    p->dspRaw[3]=0;check(accepted(p),"Zero-depth pitch EG has no PCM rate contribution");
++    p->dspRaw[5]=1;check(!accepted(p),"Pitch EG AMS depth retains scalar rendering");
++    std::cout<<"Neutral source-pitch proof checks passed\n";
++}
++
++void preparedModulationParity(){
++    for(bool dynamic:{false,true})for(bool shareFirst:{false,true}){
++        auto p=profile(dynamic);const auto support=sourceOscillatorSupport(*p);
++        check(support.pitch&&support.filter&&support.amplitude&&support.lfo[0]&&support.lfo[1],"Supported source test modules");
++        if(dynamic)check(support.pitchEnvelope&&support.filterEnvelope,"Dynamic source EG support");
++        SourceOscillatorRuntime complete,prepared;
++        complete.prepare(p.get(),981,0.2F);prepared.prepare(p.get(),981,0.2F);
++        SourceModulationContext c;std::array<float,128> cc{};std::array<bool,128> seen{};
++        c.controllers=&cc;c.controllersSeen=&seen;
++        SourceSoundEdits edits;complete.start(c,edits,96000);prepared.start(c,edits,96000);
++        std::uint32_t clock=0;float pitchLow=100,pitchHigh=-100;
++        for(unsigned slice=0;slice<24;++slice){
++            // Every non-audio context family changes across MIDI/control slices.
++            c.key=std::uint8_t(48+slice%24);c.velocity=std::uint8_t(55+slice%40);
++            c.velocityPosition=float(slice+1)/25.0F;c.velocityLevelScale=float(slice%5)/4.0F;
++            c.releaseVelocity=std::uint8_t(30+slice);c.released=slice>=12;c.damper=(slice&1U)!=0;
++            c.controlEnabled=slice!=8;c.pressureEnabled=slice!=9;c.bendEnabled=slice!=10;
++            c.pressure=float(slice%7)/6;c.polyPressure=float(slice%6)/5;c.pitchBend=float(int(slice%9)-4)/4;
++            c.tempoBpm=80+float(slice)*3;c.portamentoSwitch=(slice&1U)?127:0;
++            c.filterKeys={{50,72}};c.filterRamps={{24,-17}};c.amplitudeKeys={{48,76}};c.amplitudeRamps={{-30,18}};
++            c.manualCutoffHz=slice>=16?1700.0F:-1.0F;c.manualResonance=slice>=18?.2F:-1.0F;
++            c.filterExtraOctaves=float(slice%5)*.1F;c.resonanceExtra=float(slice%3)*.03F;
++            for(unsigned i=0;i<cc.size();++i){cc[i]=float((i*3+slice*7)%128)/127;seen[i]=(i+slice)%3!=0;}
++            edits.setController(77,slice%4==0?80:64);edits.setController(74,int(58+slice%12));
++            edits.setController(73,int(60+slice%8));edits.setController(75,int(59+slice%10));
++            edits.setController(72,int(61+slice%7));edits.setController(76,int(60+slice%9));edits.setController(78,int(57+slice%12));
++            if(slice==12){complete.release();prepared.release();}
++            complete.controlCountdown=prepared.controlCountdown=0;
++            const auto stable=sourceModulationValues(c);
++            const unsigned length=std::array<unsigned,4>{{96,17,1,127}}[slice%4];
++            for(unsigned frame=0;frame<length;++frame,++clock){
++                c.amplitudeEnvelope=.4F+.3F*std::sin(float(clock)*.013F);
++                c.pitchEnvelope=.2F*std::sin(float(clock)*.021F);c.filterEnvelope=.3F*std::cos(float(clock)*.017F);
++                c.lfo={{std::sin(float(clock)*.025F),std::cos(float(clock)*.019F)}};
++                const std::array<float,2> shared{{std::sin(float(clock)*.03F),.1F}};
++                const std::array<bool,2> flags{{shareFirst,false}};
++                const auto fullMap=sourceModulationValues(c),cachedMap=sourceModulationValues(c,&stable);
++                check(fullMap.value==cachedMap.value,"Prepared control map preserves every audio-rate input");
++                complete.tick(c,edits,96000,shared,flags);prepared.tick(c,edits,96000,shared,flags,&stable);
++                check(complete.inputs.value==prepared.inputs.value,"Prepared tick inputs match complete calculation");
++                check(complete.pitchSemitones==prepared.pitchSemitones&&complete.amplitudeGain==prepared.amplitudeGain&&
++                      complete.pan==prepared.pan&&complete.pitchMultiplier()==prepared.pitchMultiplier(),"Pitch/amp/pan parity");
++                check(complete.pitchEnvelope.value==prepared.pitchEnvelope.value&&complete.filterEnvelope.value==prepared.filterEnvelope.value,
++                      "Source EG cursors retain their original cadence");
++                for(unsigned j=0;j<2;++j)check(complete.lfo[j].phase==prepared.lfo[j].phase&&complete.lfo[j].value==prepared.lfo[j].value,
++                      "Source LFO cursors retain their original cadence");
++                float l=.2F*std::sin(float(clock)*.1F),r=.15F*std::cos(float(clock)*.08F),a=l,b=r;
++                complete.processFilter(l,r);prepared.processFilter(a,b);
++                complete.processEqualizer(l,r);prepared.processEqualizer(a,b);
++                check(std::memcmp(&l,&a,sizeof(float))==0&&std::memcmp(&r,&b,sizeof(float))==0,"Filter/EQ output remains bit exact");
++                pitchLow=std::min(pitchLow,complete.pitchSemitones);pitchHigh=std::max(pitchHigh,complete.pitchSemitones);
++            }
++        }
++        if(dynamic)check(pitchHigh-pitchLow>.01F,"Dynamic pitch fixture actually modulates");
++    }
++    std::cout<<"Prepared versus complete source-control parity passed (AMS/LFO/EG/live controller slices)\n";
++}
++
++void monoHistoryAndClockParity(){
++    for(unsigned mode:{0U,1U})for(bool equalizer:{false,true}){
++        auto p=profile(true);p->dspRaw[20]=std::uint8_t(mode);p->equalizerPresent=equalizer;
++        SourceOscillatorRuntime optimized,reference;
++        optimized.prepare(p.get(),727,0);reference.prepare(p.get(),727,0);
++        SourceModulationContext c;SourceSoundEdits edits;
++        optimized.start(c,edits,96000);reference.start(c,edits,96000);
++        for(unsigned frame=0;frame<1400;++frame){
++            if(frame==350){c.manualCutoffHz=1900;edits.setController(74,76);}
++            if(frame==700){c.manualCutoffHz=-1;edits.setController(74,64);}
++            c.amplitudeEnvelope=.5F+.3F*std::sin(float(frame)*.031F);
++            c.filterEnvelope=.3F*std::cos(float(frame)*.027F);
++            optimized.tick(c,edits,96000,{},{});reference.tick(c,edits,96000,{},{});
++            float left=.11F*std::sin(float(frame)*.1F),right=left;
++            if(frame>=200&&frame<400)right=.08F*std::cos(float(frame)*.13F);
++            if(frame==600){left=0.0F;right=-0.0F;}
++            if(frame>800)left=right=0;
++            float a=left,b=right;
++            optimized.processFilter(left,right);optimized.processEqualizer(left,right);
++            // Explicit independent recurrences are the previous stereo path.
++            const bool highPass=p->dspRaw[20]==1U;
++            a=reference.filterB.process(reference.filterA.process(a*reference.filterTrim,0U,false),0U,highPass);
++            b=reference.filterB.process(reference.filterA.process(b*reference.filterTrim,1U,false),1U,highPass);
++            a=reference.equalizerHigh.process(reference.equalizerLow.process(a*reference.equalizerTrim,0U),0U);
++            b=reference.equalizerHigh.process(reference.equalizerLow.process(b*reference.equalizerTrim,1U),1U);
++            check(std::memcmp(&left,&a,sizeof(float))==0&&std::memcmp(&right,&b,sizeof(float))==0,
++                  "Mono/stereo transitions preserve independent filter/EQ output");
++            check(optimized.filterA.ic1==reference.filterA.ic1&&optimized.filterA.ic2==reference.filterA.ic2&&
++                  optimized.filterB.ic1==reference.filterB.ic1&&optimized.filterB.ic2==reference.filterB.ic2,
++                  "Mono optimization preserves both filter histories");
++            check(optimized.equalizerLow.z1==reference.equalizerLow.z1&&optimized.equalizerLow.z2==reference.equalizerLow.z2&&
++                  optimized.equalizerHigh.z1==reference.equalizerHigh.z1&&optimized.equalizerHigh.z2==reference.equalizerHigh.z2,
++                  "Mono optimization preserves both EQ histories");
++        }
++    }
++    SourceLfoCursor lfo;const std::array<std::uint8_t,10> raw{{6,55,0,0,0,0,0,0,0,0}};
++    lfo.reset(raw.data(),91);SourceModulationValues values;SourceSoundEdits edits;
++    lfo.configure(raw.data(),values,edits,120,96000);
++    double expectedAge=0;
++    for(double rate:{0.0,96000.0,48000.0,44100.0,96000.0,-1.0,96000.0})for(unsigned i=0;i<97;++i){
++        expectedAge+=1.0/std::max(1.0,rate);lfo.process(rate);
++        check(lfo.age==expectedAge,"Cached LFO time step follows exact rate changes");
++    }
++    std::cout<<"Mono/stereo filter+EQ history and exact LFO clock checks passed\n";
++}
++#endif
++
++#ifndef SILVETON_TEST_HEADER_ONLY
++SamplePtr sample(bool crossfade){
++    auto s=std::make_shared<SampleData>();s->name="Fast PCM parity seam fixture";s->sampleRate=48000;s->channels=1;
++    s->rootKey=60;s->interleaved.resize(1024);s->totalFrames=s->interleaved.size();
++    for(unsigned i=0;i<s->interleaved.size();++i)s->interleaved[i]=.015F*(std::sin(float(i)*.041F)+.3F*std::cos(float(i)*.133F));
++    s->loop={true,13,1000,crossfade?24U:0U};check(s->valid(),"PCM fixture valid");return s;
++}
++
++std::shared_ptr<EngineState> engineState(const SamplePtr& pcm,bool dynamic,bool forceScalar){
++    auto state=std::make_shared<EngineState>();state->global.limiterEnabled=false;state->global.masterGainDb=0;
++    auto program=std::make_shared<Program>();program->name="Source PCM route parity";
++    auto ms=std::make_shared<Multisample>();SampleZone zone;zone.sample=pcm;zone.rootKey=60;ms->zones.push_back(zone);
++    for(unsigned i=0;i<8;++i){
++        ProgramLayer layer;layer.multisample=ms;layer.tuneCents=float(int(i)-3)*.71F;layer.pan=float(int(i%5)-2)*.1F;
++        layer.delaySec=float(i%3)*.00011F;layer.filter.mode=FilterMode::Bypass;
++        auto& e=layer.sourceAmpEnvelope;e.present=e.enabled=e.modulationEncodingSupported=true;
++        e.levels={0,99,88,87};e.times={std::uint8_t(9+i%7),30,31,38};layer.ampEnvelope=sourceAmpEnvelopeParams(e);
++        auto source=profile(dynamic);source->oscillatorIndex=std::uint8_t(i);
++        // An explicitly assigned zero-input AMS route is audibly identical,
++        // but deliberately does not satisfy the conservative fast-path proof.
++        if(forceScalar&&!dynamic){source->dspRaw[0]=0;source->dspRaw[1]=1;}
++        layer.sourceOscillatorDsp=source;program->layers.push_back(layer);
++    }
++    auto& upper=state->combi.part(0);upper.program=program;upper.enabled=true;upper.commonProcessing=true;
++    upper.midiChannel=0;upper.damperEnabled=true;upper.sourceVoiceInherit=false;upper.voiceMode=UpperVoiceMode::Poly;
++    return state;
++}
++
++std::vector<float> render(bool crossfade,bool dynamic,bool forceScalar){
++    SamplerEngine engine;engine.prepare(96000,96);engine.setRenderThreads(1);
++    engine.setInterpolationQuality(InterpolationQuality::Studio);engine.setState(engineState(sample(crossfade),dynamic,forceScalar));
++    std::vector<float> output(800U*96U*2U);std::array<float,192> block{};
++    for(unsigned frame=0;frame<800;++frame){
++        if(frame==1){check(engine.postNoteOn(0,60,101),"First note accepted");check(engine.postNoteOn(0,67,89),"Second note accepted");}
++        if(frame==80)check(engine.postControlChange(0,1,90),"Wheel accepted");
++        if(frame==120)check(engine.postControlChange(0,77,80),"Live vibrato accepted");
++        if(frame==170)check(engine.postControlChange(0,77,64),"Neutral vibrato restored");
++        if(frame==200)check(engine.postPitchBend(0,2300),"Bend accepted");
++        if(frame==240)check(engine.postPitchBend(0,0),"Bend restored");
++        if(frame==280)check(engine.postControlChange(0,74,71),"Cutoff accepted");
++        if(frame==320){check(engine.postControlChange(0,64,127),"Pedal accepted");check(engine.postNoteOff(0,60,40),"First note off accepted");}
++        if(frame==350)check(engine.postNoteOff(0,67,50),"Second note off accepted");
++        if(frame==380)check(engine.postControlChange(0,64,0),"Pedal release accepted");
++        engine.render(block.data(),96);
++        if(frame==50)check(engine.activeVoiceCount()==16,"All eligible layers are sounding");
++        std::copy(block.begin(),block.end(),output.begin()+frame*block.size());
++    }
++    check(engine.activeVoiceCount()==0,"All voices finish after release");
++    check(engine.droppedEventCount()==0,"No event loss");
++    for(float value:output)check(std::isfinite(value),"Finite output");
++    return output;
++}
++
++void renderParity(const std::string& dump){
++    for(bool seam:{false,true})for(bool dynamic:{false,true}){
++        const auto optimized=render(seam,dynamic,false),reference=render(seam,dynamic,true);
++        check(optimized.size()==reference.size(),"Equal render length");
++        check(std::memcmp(optimized.data(),reference.data(),optimized.size()*sizeof(float))==0,
++              "Batched and forced scalar rendering differ");
++        if(!dump.empty()){
++            std::ofstream out(dump+(seam?"-crossfade":"-loop")+(dynamic?"-dynamic":"-neutral")+".f32",std::ios::binary);
++            out.write(reinterpret_cast<const char*>(optimized.data()),static_cast<std::streamsize>(optimized.size()*sizeof(float)));
++            check(bool(out),"Reference audio dump written");
++        }
++    }
++    std::cout<<"PCM route parity passed (source DSP, detune, delays, live pitch changes, loop/crossfade seams, pedal/release)\n";
++}
++#endif
++}
++
++int main(int argc,char** argv){try{
++#ifndef SILVETON_TEST_BASELINE
++    neutralPitchProof();preparedModulationParity();monoHistoryAndClockParity();
++#endif
++#ifndef SILVETON_TEST_HEADER_ONLY
++    renderParity(argc>1?argv[1]:"");
++#else
++    (void)argc;(void)argv;
++#endif
++    return 0;
++}catch(const std::exception& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/StyleSoundEditPrecedenceTests.cpp
+@@ -0,0 +1,65 @@
++// Regression of an audible failure: imported Style CC73 used to override a
++// manual Sound Edit forever. This is a declared synthetic control fixture;
++// the separate SET playback report identifies every real sample it renders.
++#include "silveton/sampler/SamplerEngine.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <memory>
++#include <vector>
++using namespace silveton::sampler;
++constexpr double rate=96000.;
++constexpr unsigned block=96;
++std::shared_ptr<Program> fixture(){
++    auto sample=std::make_shared<SampleData>();
++    sample->sampleRate=96000;sample->channels=1;sample->rootKey=60;
++    sample->interleaved.resize(4800);
++    for(unsigned i=0;i<4800;++i)sample->interleaved[i]=.15f*static_cast<float>(std::sin(6.283185307179586*220*i/rate));
++    sample->loop={true,0,4800,0};
++    auto multi=std::make_shared<Multisample>();SampleZone zone;zone.sample=sample;multi->zones.push_back(zone);
++    auto program=std::make_shared<Program>();ProgramLayer layer;
++    layer.multisample=multi;layer.filter.mode=FilterMode::Bypass;layer.ampEnvelope={0,0,1,.05f};
++    layer.sourceAmpEnvelope.present=true;layer.sourceAmpEnvelope.enabled=true;
++    layer.sourceAmpEnvelope.levels={{0,99,99,99}};layer.sourceAmpEnvelope.times={{50,0,0,50}};
++    program->layers.push_back(layer);return program;
++}
++std::vector<float> play(bool style,int manual,int midi,bool editAfterSetup=false,bool restore=false){
++    auto state=std::make_shared<EngineState>();state->combiGeneration=1;
++    for(int i=0;i<kPartCount;++i)state->combi.part(i).enabled=false;
++    auto& part=state->combi.part(0);part.enabled=true;part.program=fixture();
++    part.breathEnabled=false;part.livePartMix=true;
++    if(!editAfterSetup&&manual>=0)part.sourceSoundEdits.setController(73,manual);
++    state->global.masterGainDb=0;state->global.limiterEnabled=false;
++    SamplerEngine engine;engine.prepare(rate,block);engine.setRenderThreads(1);
++    engine.setChannelMixEnabled(style);engine.setState(state);
++    engine.postControlChange(0,73,static_cast<unsigned char>(midi));
++    std::vector<float> scratch(2*block);
++    engine.render(scratch.data(),block);
++    if(editAfterSetup){
++        auto edited=std::make_shared<EngineState>(*state);edited->combi.part(0).sourceSoundEdits.setController(73,manual);
++        engine.setState(edited);engine.render(scratch.data(),block);
++        if(restore){
++            auto inherited=std::make_shared<EngineState>(*edited);inherited->combi.part(0).sourceSoundEdits={};
++            engine.setState(inherited);engine.render(scratch.data(),block);
++        }
++    }
++    engine.postNoteOn(0,60,127);
++    std::vector<float> output(2*1920);
++    for(unsigned pos=0;pos<1920;pos+=block)engine.render(output.data()+2*pos,block);
++    return output;
++}
++double rms(const std::vector<float>& audio){double sum=0;for(auto v:audio){if(!std::isfinite(v))return -1;sum+=v*v;}return std::sqrt(sum/audio.size());}
++double difference(const std::vector<float>& a,const std::vector<float>& b){double d=0;for(unsigned i=0;i<a.size();++i)d=std::max(d,std::abs(static_cast<double>(a[i])-b[i]));return d;}
++int main(){
++    const auto slow=play(true,-1,127),fast=play(true,-1,0);
++    const auto manual=play(true,0,127),live=play(true,0,127,true),restored=play(true,0,127,true,true);
++    const auto keyboard=play(false,127,0);
++    const bool audible=rms(fast)>.005&&rms(fast)>rms(slow)*10;
++    const bool overrides=difference(manual,fast)<1e-7&&difference(live,fast)<1e-7;
++    const bool inherit=difference(restored,slow)<1e-7;
++    const bool keyboardPreserved=difference(keyboard,fast)<1e-7;
++    std::printf("96000 Hz, 96 frames, Studio; synthetic PCM with original envelope engine\n");
++    std::printf("RMS original slow CC127 %.9f, original fast CC0 %.9f, manual CC0 over source CC127 %.9f, live edit %.9f\n",rms(slow),rms(fast),rms(manual),rms(live));
++    std::printf("audible_fixture=%s style_override=%s reset_inherits=%s keyboard_live_MIDI=%s\n",audible?"PASS":"FAIL",overrides?"PASS":"FAIL",inherit?"PASS":"FAIL",keyboardPreserved?"PASS":"FAIL");
++    return audible&&overrides&&inherit&&keyboardPreserved?0:1;
++}
+--- a/silveton_pro_payload/host/src/ArrangerHost.cpp
++++ b/silveton_pro_payload/host/src/ArrangerHost.cpp
+@@ -196,7 +196,7 @@
+     std::array<PersistentTrack,8> tracks;
+ };
+ struct PersistentSessionData {
+-    int version{23};
++    int version{24};
+     std::array<PersistentPlayer,2> players;
+     std::string catalogRoot;
+     sampler::GlobalState tuning;
+@@ -216,7 +216,7 @@
+     std::istringstream input(text);std::string line;
+     if(!std::getline(input,line))return fail("Missing saved session header");
+     std::istringstream header(line);std::string magic;int version=0;
+-    if(!(header>>magic>>version)||magic!="SILVETON_ARRANGER"||(version<4||version>23)||!done(header))return fail("Unsupported saved session version");
++    if(!(header>>magic>>version)||magic!="SILVETON_ARRANGER"||(version<4||version>24)||!done(header))return fail("Unsupported saved session version");
+     result.version=version;
+     bool globalSeen=false,tuningSeen=false,catalogSeen=false,liveSeen=false,legacyGuitarSeen=false,velocitySeen=false;
+     while(std::getline(input,line)){
+@@ -291,7 +291,7 @@
+         }else if(kind=="FX"){
+             int player=-1;if(version<8||!(row>>player)||!playerOk(player))return fail("Invalid saved FX player");
+             auto& v=result.players[player];
+-            if(v.fxSeen||!readStyleFx(row,v.effects,version>=11,version>=12,version>=13,version>=14,version>=17,version>=18,version>=19,version>=20)||!done(row))return fail("Invalid saved Style FX");
++            if(v.fxSeen||!readStyleFx(row,v.effects,version>=11,version>=12,version>=13,version>=14,version>=17,version>=18,version>=19,version>=20,version>=24)||!done(row))return fail("Invalid saved Style FX");
+             v.fxSeen=true;
+         }else if(kind=="TRACK"){
+             int player=-1,track=-1;if(!(row>>player>>track)||!trackOk(player,track))return fail("Invalid saved track index");
+@@ -4230,7 +4230,7 @@
+     if(saved.tempoLock)saved.players[1].bpm=saved.players[0].bpm;
+     if(!validPath(saved.catalogRoot)){impl_->error="The SET catalog path cannot be stored in the session";return {};}
+     std::ostringstream text;text<<std::setprecision(std::numeric_limits<double>::max_digits10);
+-    text<<"SILVETON_ARRANGER 23\n";
++    text<<"SILVETON_ARRANGER 24\n";
+     text<<"GLOBAL "<<saved.split<<' '<<saved.memory<<' '<<saved.crossfade<<' '<<saved.recognition<<' '<<saved.scanArea<<' '
+         <<saved.splitEnabled<<' '<<saved.bassInversion<<' '<<saved.damperLatch<<' '<<saved.tempoLock<<' '
+         <<saved.globalSplit<<' '<<saved.autoFill<<' '<<saved.autoFillMode<<' '<<saved.scaleAssignment<<' '<<saved.memoryMode<<'\n';
+--- a/silveton_pro_payload/host/src/ArrangerStyleEdits.inc
++++ b/silveton_pro_payload/host/src/ArrangerStyleEdits.inc
+@@ -8,7 +8,7 @@
+     int binding{0},slot{0};std::string programIdentity;
+ };
+ struct SavedStyleEdit {
+-    int formatVersion{14};
++    int formatVersion{15};
+     StyleFxRack effects;
+     std::string sourcePath,identity,name;
+     double bpm{120};bool autoFill{true};int element{3};
+@@ -199,7 +199,7 @@
+         if(!styleEditProgramMatches(program,track.programIdentity,edit.formatVersion<13,true))return {};
+         track.programIdentity=styleEditProgramIdentity(program);
+     }
+-    std::ostringstream out;out<<std::setprecision(std::numeric_limits<double>::max_digits10)<<"SILVETON_STYLE_EDITS 14\n"
++    std::ostringstream out;out<<std::setprecision(std::numeric_limits<double>::max_digits10)<<"SILVETON_STYLE_EDITS 15\n"
+         <<std::quoted(edit.sourcePath)<<'\n'<<std::quoted(edit.identity)<<'\n'<<std::quoted(edit.name)<<'\n'
+         <<edit.bpm<<' '<<edit.autoFill<<' '<<edit.element<<'\n';
+     for(const auto& t:edit.tracks){out<<t.mask<<' '<<t.db<<' '<<t.pan<<' '<<t.mute<<' '<<t.binding<<' '<<t.slot<<' '<<std::quoted(t.programIdentity);writeStyleSound(out,t.soundSettings);out<<'\n';}
+@@ -211,7 +211,7 @@
+     if(bytes.empty()||bytes.size()>kStyleEditMaximumBytes)return false;
+     std::istringstream in(bytes);std::string magic,end;int version=0,fill=-1;
+     if(!(in>>magic>>version>>std::quoted(edit.sourcePath)>>std::quoted(edit.identity)>>std::quoted(edit.name)>>edit.bpm>>fill>>edit.element)||
+-       magic!="SILVETON_STYLE_EDITS"||(version<1||version>14)||!styleEditValidText(edit.sourcePath)||!styleEditValidText(edit.name,256U)||edit.identity.size()!=64U||
++       magic!="SILVETON_STYLE_EDITS"||(version<1||version>15)||!styleEditValidText(edit.sourcePath)||!styleEditValidText(edit.name,256U)||edit.identity.size()!=64U||
+        !std::isfinite(edit.bpm)||edit.bpm<20||edit.bpm>400||(fill!=0&&fill!=1)||edit.element<0||edit.element>=static_cast<int>(arranger::kElementCount))return false;
+     const auto isDigest=[](const std::string& s){return s.size()==64U&&std::all_of(s.begin(),s.end(),[](unsigned char c){return std::isxdigit(c)!=0;});};
+     if(!isDigest(edit.identity))return false;
+@@ -227,7 +227,7 @@
+         if(!(in>>std::quoted(k.first)>>std::quoted(k.second))||!styleEditValidText(k.first,65536U)||!styleEditValidText(k.second,256U))return false;
+         if(k.first.empty()!=k.second.empty())return false;
+     }
+-    if(version>=3&&!readStyleFx(in,edit.effects,version>=6,version>=7,version>=8,version>=9,version>=10,version>=11,version>=12,version>=13))return false;
++    if(version>=3&&!readStyleFx(in,edit.effects,version>=6,version>=7,version>=8,version>=9,version>=10,version>=11,version>=12,version>=13,version>=15))return false;
+     if(!(in>>end)||end!="END")return false;
+     in>>std::ws;return in.eof();
+ }
+--- a/silveton_pro_payload/host/src/ArrangerStyleFx.inc
++++ b/silveton_pro_payload/host/src/ArrangerStyleFx.inc
+@@ -171,7 +171,7 @@
+     out<<' '<<rack.sourceEffects;
+     return writeStyleNumberedFx(out,rack);
+ }
+-bool readStyleFx(std::istream& in,StyleFxRack& rack,bool hasControls,bool hasRanges,bool gates,bool hasGuitars,bool hasSourceEffects,bool hasNumbered=false,bool hasModulating=false,bool hasSourcePortamento=false){
++bool readStyleFx(std::istream& in,StyleFxRack& rack,bool hasControls,bool hasRanges,bool gates,bool hasGuitars,bool hasSourceEffects,bool hasNumbered=false,bool hasModulating=false,bool hasSourcePortamento=false,bool hasSoundEdits=false){
+     int routing;if(!(in>>routing)||routing<0||routing>1)return false;
+     rack.routing=static_cast<sampler::EffectRouting>(routing);
+     const auto slot=[&](sampler::EffectSlot& f){
+@@ -191,7 +191,7 @@
+     for(auto& f:rack.insert)if(!slot(f))return false;
+     for(auto& track:rack.sends)for(float& s:track)if(!(in>>s)||!std::isfinite(s)||s<0||s>1)return false;
+     if(hasControls){
+-        for(auto& preset:rack.channels)if(!preset.read(in,gates,hasSourcePortamento))return false;
++        for(auto& preset:rack.channels)if(!preset.read(in,gates,hasSourcePortamento,hasSoundEdits))return false;
+         for(int& mode:rack.fillModes)if(!(in>>mode)||mode<0||mode>14)return false;
+     }
+     if(hasRanges){
+--- a/silveton_pro_payload/host/src/ArrangerTrackControls.inc
++++ b/silveton_pro_payload/host/src/ArrangerTrackControls.inc
+@@ -1,7 +1,7 @@
+ // Visit only the channel controls. A Style never stores a PCM buffer, a keyboard
+ // assignment, a mixer trim, or an internal routing channel in this record.
+ template<class Part,class Visit>
+-void visitStyleChannel(Part& u,Visit visit,bool gates=true,bool sourcePortamento=true){
++void visitStyleChannel(Part& u,Visit visit,bool gates=true,bool sourcePortamento=true,bool soundEdits=true){
+     visit(u.voiceMode,0,2);visit(u.portaMode,0,3);visit(u.portamentoSec,0,.1);
+     visit(u.portaTime,0,127);visit(u.portaFingered,0,1);visit(u.portaRateMode,0,1);
+     visit(u.octave,-4,4);visit(u.transposeSemitones,-36,36);visit(u.tuneCents,-1200,1200);visit(u.pitchBendRange,0,24);
+@@ -22,6 +22,13 @@
+         visit(g.thresholdDb,-30,10);visit(g.rangeDb,0,40);visit(g.holdSec,0,4);visit(g.releaseSec,.1,4);
+     }
+     if(sourcePortamento){visit(u.sourcePortamentoInherit,0,1);visit(u.sourceVoiceInherit,0,1);}
++    if(soundEdits){
++        // Only manual Style offsets live in the COMBI. Missing (-1) keeps
++        // following the original per-element MIDI controllers after recall.
++        for(auto& raw:u.sourceSoundEdits.raw)visit(raw,-1,127);
++        visit(u.sourceSoundEdits.portamentoTimeRaw,-1,127);
++        visit(u.sourceSoundEdits.portamentoOnRaw,-1,127);
++    }
+ }
+ struct StyleChannelPreset {
+     std::vector<double> values;
+@@ -42,7 +49,7 @@
+         });
+         part.eqLowDb=part.eq.band[0].gainDb;part.eqMidDb=part.eq.band[2].gainDb;part.eqHighDb=part.eq.band[4].gainDb;
+     }
+-    bool read(std::istream& in,bool gates,bool sourcePortamento){
++    bool read(std::istream& in,bool gates,bool sourcePortamento,bool soundEdits=false){
+         sampler::UpperPart part;bool ok=true;
+         // Older authored Style records had only manual glide controls.
+         part.sourcePortamentoInherit=sourcePortamento;
+@@ -53,7 +60,7 @@
+             // Text records may contain the exact promoted value of a float endpoint.
+             if(v<static_cast<float>(lo)||v>static_cast<float>(hi)||(!std::is_floating_point_v<T>&&std::trunc(v)!=v)){ok=false;return;}
+             field=static_cast<T>(v);
+-        },gates,sourcePortamento);
++        },gates,sourcePortamento,soundEdits);
+         const auto inherited=[](float v,float min){return v==-1.0F||v>=min;};
+         if(!ok||part.keyLow>part.keyHigh||part.velocityLow>part.velocityHigh||
+            !inherited(part.toneAttackMs,0)||!inherited(part.toneDecayMs,0)||!inherited(part.toneSustain,0)||
+--- a/silveton_pro_payload/host/tests/SourceIdentityMigrationTests.cpp
++++ b/silveton_pro_payload/host/tests/SourceIdentityMigrationTests.cpp
+@@ -37,6 +37,33 @@
+     check(bytes.compare(0,prefix.size(),prefix)==0,"fixture has the expected current format header");
+     bytes.replace(0,prefix.size(),std::string(to)+"\n");
+     return bytes;
++}
++// Legacy Style13/session20 fixtures predate the ten optional Sound Edit
++// controller values added per channel in Style15/session24. Remove that tail
++// as well as downgrading the header; a newer body with an old header is invalid.
++std::string withoutSoundEditFields(const std::string& bytes) {
++    std::istringstream input(bytes);std::ostringstream output;std::string line;
++    while(std::getline(input,line)){
++        if(line.find(" SVNF ")!=std::string::npos){
++            std::istringstream fields(line);std::vector<std::string> tokens;
++            for(std::string value;fields>>value;)tokens.push_back(value);
++            const std::size_t prefix=line.compare(0,3,"FX ")==0?2U:0U;
++            // Fixed wire schema: routing, 12 effect slots of 17 values,
++            // 8x4 sends, then 8 channel records of 66 legacy + 10 new values.
++            const std::size_t first=prefix+1U+12U*17U+8U*4U;
++            constexpr std::size_t oldFields=66U,newFields=10U;
++            check(tokens.size()>first+8U*(oldFields+newFields),"complete current FX fixture");
++            for(int track=7;track>=0;--track){
++                const auto begin=first+static_cast<std::size_t>(track)*(oldFields+newFields)+oldFields;
++                for(std::size_t i=begin;i<begin+newFields;++i)
++                    check(tokens[i]=="-1","identity migration fixture has no manual Sound offsets");
++                tokens.erase(tokens.begin()+static_cast<std::ptrdiff_t>(begin),tokens.begin()+static_cast<std::ptrdiff_t>(begin+newFields));
++            }
++            line.clear();for(const auto& token:tokens){if(!line.empty())line+=' ';line+=token;}
++        }
++        output<<line<<'\n';
++    }
++    return output.str();
+ }
+ std::string digest(const std::string& bytes) {
+     const auto hash=sampler::sha256(reinterpret_cast<const std::uint8_t*>(bytes.data()),bytes.size());
+@@ -118,7 +145,7 @@
+     std::filesystem::create_directories(legacy);
+     auto pointer=readBytes(pointerPath(current));
+     const auto previous=revisionName(pointer);
+-    const auto bytes=withHeader(readBytes(current/previous),"SILVETON_STYLE_EDITS 14","SILVETON_STYLE_EDITS 13");
++    const auto bytes=withHeader(withoutSoundEditFields(readBytes(current/previous)),"SILVETON_STYLE_EDITS 15","SILVETON_STYLE_EDITS 13");
+     const auto revision="ARRANGER_STYLE_REV_"+digest(bytes)+".svstyle";
+     const auto offset=pointer.find(previous);
+     check(offset!=std::string::npos,"saved Style revision occurs in its pointer");
+@@ -181,7 +208,7 @@
+         check(arranger.assignSound(0,kTrack,kSoundSlot,oldSound),"public host assigns exact schema1 Sound");pump(arranger);
+         currentFormatOldSession=arranger.persistentSession();
+         const auto oldIdentity=trackIdentity(currentFormatOldSession);
+-        oldSession=withHeader(currentFormatOldSession,"SILVETON_ARRANGER 23","SILVETON_ARRANGER 20");
++        oldSession=withHeader(withoutSoundEditFields(currentFormatOldSession),"SILVETON_ARRANGER 24","SILVETON_ARRANGER 20");
+         const auto velocityStart=oldSession.find("VELOCITY ");check(velocityStart!=std::string::npos,"current session has velocity control");oldSession.erase(velocityStart,oldSession.find('\n',velocityStart)-velocityStart+1);
+         const auto globalStart=oldSession.find("GLOBAL ");const auto globalEnd=oldSession.find('\n',globalStart);
+         const auto field=oldSession.rfind(' ',globalEnd);oldSession.erase(field,globalEnd-field);
+@@ -201,8 +228,8 @@
+         check(trackIdentity(arranger.persistentSession())==currentIdentity,"migrated Style captures current Sound fingerprint");
+         check(arranger.saveStyleEdits(0,1,2,"Migrated Sound"),"migrated Style can be saved in current format");
+         const auto revision=revisionName(readBytes(pointerPath(legacyDirectory,2)));
+-        check(readBytes(legacyDirectory/revision).find("SILVETON_STYLE_EDITS 14\n")==0,
+-              "resaved migrated Style upgrades to style14");
++        check(readBytes(legacyDirectory/revision).find("SILVETON_STYLE_EDITS 15\n")==0,
++              "resaved migrated Style upgrades to style15");
+         arranger.stopStreaming();
+     }
+     {
+@@ -217,7 +244,7 @@
+         check(arranger.restorePersistentSession(oldSession),"session20 permits exact SVOD schema1 identity migration");
+         pump(arranger);check(arranger.persistentSessionRestoreCommitted(),"migrated session commits");
+         verifyCurrentSound(arranger,currentSound);migratedSession=arranger.persistentSession();
+-        check(migratedSession.find("SILVETON_ARRANGER 23\n")==0&&trackIdentity(migratedSession)==currentIdentity,
++        check(migratedSession.find("SILVETON_ARRANGER 24\n")==0&&trackIdentity(migratedSession)==currentIdentity,
+               "migrated session upgrades both version and exact Sound fingerprint");
+         arranger.stopStreaming();
+     }
+--- a/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
++++ b/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
+@@ -57,7 +57,7 @@
+             const auto now=arranger::liveClockMs();
+             std::ostringstream out;
+             if(first){
+-                out<<"SILVETON ARRANGER LIVE 0.2.47 | start_unix_s="<<std::time(nullptr)
++                out<<"SILVETON ARRANGER LIVE 0.2.48 | start_unix_s="<<std::time(nullptr)
+                    <<" | times in ms from launch | MIDI notes numbered 0..127\n";
+                 first=false;
+             }
+--- a/silveton_pro_payload/ui/src/ArrangerSoundDials.inc
++++ b/silveton_pro_payload/ui/src/ArrangerSoundDials.inc
+@@ -178,14 +178,14 @@
+                     auto enlarged=dialGesture;enlarged.rect={cx-185,cy-153,cx+185,cy+153};hits_.push_back(std::move(enlarged));
+                     editButton({body.left+120,cy-48,cx-250,cy+50},"−",false,[=]{send(write,std::clamp(std::round((current-step)/step)*step,low,high));});
+                     editButton({cx+250,cy-48,body.right-120,cy+50},"+",false,[=]{send(write,std::clamp(std::round((current+step)/step)*step,low,high));});
+-                    editButton({cx-170,body.bottom-90,cx+170,body.bottom-16},(relative||resetValue==-1)?"От звука":"Начална стойност",false,[=]{send(write,resetValue);});
++                    editButton({cx-170,body.bottom-90,cx+170,body.bottom-16},(player>=0&&trackSound&&resetValue==-65)?"От стила":(relative||resetValue==-1)?"От звука":"Начална стойност",false,[=]{send(write,resetValue);});
+                     return;
+                 }
+                 const float w=body.width()/5,y=body.top+86,h=90;
+                 editButton({body.left+8,y,body.left+w-4,y+h},"−",false,[=]{send(write,std::clamp(std::round((current-step)/step)*step,low,high));});
+                 label(c,format(current),body.left+2*w,y+h*.62F,home?32:26,liveText,true,2*w-8,Align::Center);
+                 editButton({body.left+3*w,y,body.left+4*w-5,y+h},"+",false,[=]{send(write,std::clamp(std::round((current+step)/step)*step,low,high));});
+-                editButton({body.left+4*w,y,body.right-8,y+h},(relative||resetValue==-1)?"От звука":"Начална стойност",false,[=]{send(write,resetValue);});
++                editButton({body.left+4*w,y,body.right-8,y+h},(player>=0&&trackSound&&resetValue==-65)?"От стила":(relative||resetValue==-1)?"От звука":"Начална стойност",false,[=]{send(write,resetValue);});
+                 if(!home&&inherited&&!relative)label(c,"* Стойност от звука",body.centerX(),body.bottom-15,15,liveDim,false,500,Align::Center);
+             };
+         }
+@@ -225,9 +225,19 @@
+     if(player>=0&&activityPlayer_==player&&activitySerial_==selection&&activity_.sourcePrograms[part]){
+         program=activity_.sourcePrograms[part];representative=activity_.representativeLayers[part];
+     }
+-    const auto savedSoundEdits=player>=0?players_[static_cast<std::size_t>(player)].tracks[static_cast<std::size_t>(part)].sourceSoundEdits:u.sourceSoundEdits;
++    const auto originalSoundEdits=player>=0?players_[static_cast<std::size_t>(player)].tracks[static_cast<std::size_t>(part)].sourceSoundEdits:u.sourceSoundEdits;
++    auto savedSoundEdits=originalSoundEdits;
++    if(player>=0){
++        // A Style's original controllers belong to its MIDI stream. The
++        // channel COMBI contains only explicit manual edits; -1 follows the
++        // current source value, including changes in a later Style element.
++        for(int cc=71;cc<=78;++cc)if(u.sourceSoundEdits.controller(cc)>=0)
++            savedSoundEdits.setController(cc,u.sourceSoundEdits.controller(cc));
++        for(const int cc:{5,65})if(u.sourceSoundEdits.controller(cc)>=0)
++            savedSoundEdits.setController(cc,u.sourceSoundEdits.controller(cc));
++    }
+     if(program&&!home)editButton(RectF{715,210,797,257},"Source",false,
+-        [this,program,edits=savedSoundEdits]{openOriginalSoundSettings(program,edits);});
++        [this,program,edits=originalSoundEdits]{openOriginalSoundSettings(program,edits);});
+     // For engine-only parts use the sampler defaults without already applied overrides.
+     if(!program){
+         const sampler::EnvelopeParams env{};
+@@ -344,7 +354,7 @@
+         constexpr TrackControl trackControls[]={{"Attack",73},{"Decay",75},{"Release",72},{"Cutoff",74},
+             {"Resonance",71},{"LFO Depth",77},{"LFO Speed",76},{"LFO Delay",78}};
+         for(const auto& control:trackControls){
+-            const int raw=u.sourceSoundEdits.controller(control.cc);
++            const int raw=savedSoundEdits.controller(control.cc);
+             const int value=raw<0?0:raw-64;
+             dial(control.name,value,-64,63,1,Scale::Linear,false,true,
+                  [raw](float v){
