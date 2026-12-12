@@ -1,0 +1,574 @@
+--- a/silveton_pro_payload/android/settings.gradle.kts
++++ b/silveton_pro_payload/android/settings.gradle.kts
+@@ -14,5 +14,5 @@
+     }
+ }
+ 
+-rootProject.name = "SILVETON-ARRANGER-0.2.46"
++rootProject.name = "SILVETON-ARRANGER-0.2.47"
+ include(":app")
+--- a/silveton_pro_payload/android/app/build.gradle.kts
++++ b/silveton_pro_payload/android/app/build.gradle.kts
+@@ -30,8 +30,8 @@
+         applicationId = "com.silveton.arranger.sets"
+         minSdk = 26
+         targetSdk = 35
+-        versionCode = 252
+-        versionName = "0.2.46"
++        versionCode = 253
++        versionName = "0.2.47"
+ 
+         externalNativeBuild {
+             cmake {
+--- a/silveton_pro_payload/android/app/src/main/java/com/silveton/arranger/panel/ArrangerActivity.java
++++ b/silveton_pro_payload/android/app/src/main/java/com/silveton/arranger/panel/ArrangerActivity.java
+@@ -111,7 +111,7 @@
+     private volatile boolean closing;
+     private Thread bankCheck;
+     private void verifyBank(ParcelFileDescriptor file,android.app.ProgressDialog progress) throws Exception {
+-                if(file==null || (file.getStatSize()!=PortableBankWriter.TOTAL&&file.getStatSize()!=BaseLayout.TOTAL))throw new InvalidFactoryBank("Избери готова банка за SILVETON 0.2.46.");
++                if(file==null || (file.getStatSize()!=PortableBankWriter.TOTAL&&file.getStatSize()!=BaseLayout.TOTAL))throw new InvalidFactoryBank("Избери готова банка за SILVETON 0.2.47.");
+                 boolean standard=file.getStatSize()==BaseLayout.TOTAL;
+                 try(java.io.FileInputStream in=new ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(file.getFileDescriptor()))){
+                     java.nio.channels.FileChannel ch=in.getChannel();ch.position(0);
+@@ -387,7 +387,7 @@
+         if(result!=RESULT_OK || data==null || data.getData()==null){selectingBank=false;return;}
+         android.net.Uri uri=data.getData();
+         android.app.ProgressDialog progress=new android.app.ProgressDialog(this);
+-        progress.setTitle("Factory Sound · 0.2.46");
++        progress.setTitle("Factory Sound · 0.2.47");
+         progress.setMessage("Еднократна проверка на банката…");
+         progress.setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL);progress.setMax(100);
+         progress.setCancelable(true);progress.setCanceledOnTouchOutside(false);
+--- a/silveton_pro_payload/core/include/silveton/sampler/BankPcmStream.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/BankPcmStream.h
+@@ -23,13 +23,13 @@
+ namespace silveton::sampler {
+ class SharedMappedBank {
+ public:
+-    static std::shared_ptr<SharedMappedBank> open(const std::string& path, std::string& error) {
++    static std::shared_ptr<SharedMappedBank> open(const std::string& path, std::string& error, bool warmSmallBank = true) {
+         const int fd = ::open(path.c_str(), O_RDONLY);
+         if (fd < 0) {
+             error = "Cannot open SILVETON bank: " + path;
+             return nullptr;
+         }
+-        return adopt(fd,error);
++        return adopt(fd,error,warmSmallBank);
+     }
+     static std::shared_ptr<SharedMappedBank> fromDescriptor(int original,std::string& error) {
+         const int fd=::fcntl(original,F_DUPFD_CLOEXEC,0);
+@@ -37,7 +37,7 @@
+         return adopt(fd,error);
+     }
+ private:
+-    static std::shared_ptr<SharedMappedBank> adopt(int fd,std::string& error){
++    static std::shared_ptr<SharedMappedBank> adopt(int fd,std::string& error,bool warmSmallBank=true){
+         struct stat st {};
+         if (fstat(fd, &st) != 0 || st.st_size < 0) {
+             ::close(fd);
+@@ -68,7 +68,7 @@
+ #endif
+ #ifdef MADV_WILLNEED
+         constexpr std::uint64_t kWholeBankWarmLimit = 256ULL * 1024ULL * 1024ULL;
+-        if (size <= kWholeBankWarmLimit) {
++        if (warmSmallBank && size <= kWholeBankWarmLimit) {
+             (void)madvise(mapping, static_cast<std::size_t>(size), MADV_WILLNEED);
+         }
+ #endif
+--- a/silveton_pro_payload/core/include/silveton/arranger/Pa5xSampleDiskCache.h
++++ b/silveton_pro_payload/core/include/silveton/arranger/Pa5xSampleDiskCache.h
+@@ -44,6 +44,28 @@
+     explicit operator bool() const noexcept { return stream != nullptr; }
+ };
+ 
++// One private, immutable packed cache per SET root. Scoped to its loading
++// thread; existing per-recording caches remain the recovery source. The scope
++// is never used from the realtime audio/MIDI path.
++class Pa5xPackedSampleCacheScope final {
++public:
++    Pa5xPackedSampleCacheScope(const std::string& directory,const std::string& setRoot);
++    ~Pa5xPackedSampleCacheScope();
++    Pa5xPackedSampleCacheScope(const Pa5xPackedSampleCacheScope&)=delete;
++    Pa5xPackedSampleCacheScope& operator=(const Pa5xPackedSampleCacheScope&)=delete;
++    struct State;
++private:
++    std::unique_ptr<State> state_;
++    State* previous_{nullptr};
++};
++// Before publishing the new graph, consolidate streamed recordings and bind
++// their existing SampleData objects to BankPcmStream (factory playback path).
++// Never modifies a published graph or the original SET. On failure all old
++// streams remain usable. A warm open of the same entries does not rewrite.
++// A nonempty status describes the outcome, including a possible fallback.
++bool consolidatePa5xSampleBank(const std::vector<std::shared_ptr<sampler::SampleData>>& unpublished,
++    const std::atomic<bool>* cancel,std::string& status);
++
+ // Worker/control thread only. The first frames are copied into bounded resident
+ // memory while the remaining recording uses the existing SampleStream/prefetch
+ // path. A cache hit reads only the128-byte header and requested prefix while
+--- a/silveton_pro_payload/core/src/arranger/Pa5xSampleDiskCache.cpp
++++ b/silveton_pro_payload/core/src/arranger/Pa5xSampleDiskCache.cpp
+@@ -1,5 +1,7 @@
+ #include "silveton/arranger/Pa5xSampleDiskCache.h"
+ #include "silveton/sampler/SvBankFormat.h"
++#include "silveton/sampler/BankPcmStream.h"
++#include "silveton/arranger/PaSampleIdentity.h"
+ 
+ #include "silveton/sampler/SamplerTypes.h"
+ #include <unordered_map>
+@@ -13,6 +15,8 @@
+ #include <cstring>
+ #include <fcntl.h>
+ #include <limits>
++#include <map>
++#include <stdexcept>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -124,6 +128,223 @@
+     std::string out;out.reserve(digest.size()*2U);
+     for(const auto value:digest){out.push_back(digits[value>>4U]);out.push_back(digits[value&15U]);}
+     return out;
++}
++
++namespace {
++// Index-only checksum: startup never scans the full PCM payload. Each immutable
++// content identity incorporates the original PCM hash and KMP decode metadata.
++constexpr std::size_t packedHeaderBytes=256U,packedRecordBytes=64U;
++constexpr std::array<std::uint8_t,8> packedMagic{{'S','V','U','P','C','M','1',0}};
++struct PackedEntry {
++    Digest digest{};
++    std::uint64_t uid{},frames{},offset{};
++    std::uint32_t rate{};
++    std::uint16_t channels{},format{};
++    std::uint64_t frameBytes()const noexcept{return channels*(format==1U?2U:4U);}
++    bool matchesSpec(const Pa5xSampleDiskSpec& s)const noexcept{
++        return uid==s.resourceId&&frames==s.frameCount&&rate==s.sampleRate&&channels==s.channels;
++    }
++};
++using PackedIndex=std::map<Digest,PackedEntry>;
++struct PackedBank {
++    std::shared_ptr<sampler::SharedMappedBank> mapping;
++    PackedIndex index;
++    static PackedBank open(const std::string& path){
++        PackedBank out;std::string error;
++        auto bank=sampler::SharedMappedBank::open(path,error,false);
++        if(!bank||bank->size()<packedHeaderBytes)return {};
++        const auto* h=bank->data();
++        if(!std::equal(packedMagic.begin(),packedMagic.end(),h)||get64(h+8)!=bank->size())return {};
++        const auto count=get64(h+16),tableOffset=get64(h+24);
++        if(count>1000000U||tableOffset<packedHeaderBytes||tableOffset>bank->size()||
++           bank->size()-tableOffset!=count*packedRecordBytes)return {};
++        const auto* table=h+static_cast<std::size_t>(tableOffset);
++        const auto digest=sampler::sha256(table,static_cast<std::size_t>(count)*packedRecordBytes);
++        if(!std::equal(digest.begin(),digest.end(),h+32))return {};
++        // Records are in payload order; allow at most three bytes of alignment
++        // padding. Reject any overlap, out-of-bounds offset or duplicate key.
++        std::uint64_t end=packedHeaderBytes;
++        for(std::uint64_t i=0;i<count;++i){
++            const auto* r=table+static_cast<std::size_t>(i)*packedRecordBytes;PackedEntry e;
++            std::copy(r,r+32,e.digest.begin());e.uid=get64(r+32);e.frames=get64(r+40);
++            e.offset=get64(r+48);e.rate=get32(r+56);e.channels=get16(r+60);e.format=get16(r+62);
++            if(!e.uid||!e.frames||!e.rate||(e.channels!=1U&&e.channels!=2U)||(e.format!=1U&&e.format!=3U)||
++               e.offset<end||e.offset-end>3U||e.offset%4U||e.offset>tableOffset||
++               e.frames>(tableOffset-e.offset)/e.frameBytes()||!out.index.emplace(e.digest,e).second)return {};
++            end=e.offset+e.frames*e.frameBytes();
++        }
++        if(end!=tableOffset)return {};
++        out.mapping=std::move(bank);return out;
++    }
++    std::shared_ptr<const sampler::SampleStream> stream(const Pa5xSampleDiskSpec& spec)const{
++        if(!mapping)return {};
++        const auto it=index.find(digestOf(spec));
++        if(it==index.end()||!it->second.matchesSpec(spec))return {};
++        const auto& e=it->second;
++        return std::make_shared<sampler::BankPcmStream>(mapping,e.offset,e.frames,e.rate,e.channels,
++            static_cast<std::uint8_t>(e.format),static_cast<std::uint8_t>(e.format==1U?16U:32U));
++    }
++};
++struct TempPackedFile {
++    std::string path;int fd{-1};
++    ~TempPackedFile(){if(fd>=0)::close(fd);if(!path.empty())::unlink(path.c_str());}
++    bool open(const std::string& destination){
++        const auto temp=destination+".tmp-XXXXXX";std::vector<char> n(temp.begin(),temp.end());n.push_back(0);
++        fd=::mkstemp(n.data());if(fd<0)return false;path=n.data();(void)::fcntl(fd,F_SETFD,FD_CLOEXEC);return true;
++    }
++    bool finish(){if(fd<0||::fsync(fd)!=0)return false;const int old=fd;fd=-1;return ::close(old)==0;}
++};
++float rawFloat(const std::uint8_t* p)noexcept{auto bits=get32(p);float f=0;std::memcpy(&f,&bits,sizeof(f));return f;}
++// PCM16 is used only if every float is exactly representable, not quantized.
++// Retain fractional PCM, over-range data and negative zero as Float32.
++bool exactPcm16(float f)noexcept{
++    if(!std::isfinite(f)||f<-1.0F||f>32767.0F/32768.0F||(f==0.0F&&std::signbit(f)))return false;
++    const auto scaled=f*32768.0F;return scaled==std::trunc(scaled);
++}
++bool writePackedAudio(int fd,const sampler::RawPcmView& raw,PackedEntry& e,const std::atomic<bool>* cancel){
++    if(!raw.data||raw.frames!=e.frames||raw.channels!=e.channels||
++       (raw.format!=sampler::RawPcmView::kFloat32&&raw.format!=sampler::RawPcmView::kPcm16)||
++       e.frames>std::numeric_limits<std::size_t>::max()/raw.frameBytes())return false;
++    const auto values=static_cast<std::size_t>(e.frames)*e.channels;
++    e.format=1U;
++    if(raw.format==sampler::RawPcmView::kFloat32){
++        for(std::size_t i=0;i<values;++i){
++            if((i%16384U)==0U&&cancelled(cancel))return false;
++            const auto f=rawFloat(raw.data+i*4U);
++            if(!std::isfinite(f))return false;
++            if(!exactPcm16(f))e.format=3U;
++        }
++    }
++    constexpr std::size_t chunk=16384U;
++    std::array<std::uint8_t,chunk*2U> pcm{};
++    for(std::size_t begin=0;begin<values;){
++        if(cancelled(cancel))return false;
++        const auto n=std::min(chunk,values-begin);
++        const auto bps=e.format==1U?2U:4U;
++        const std::uint8_t* data=raw.data+begin*raw.bytesPerSample();
++        if(raw.format==sampler::RawPcmView::kFloat32&&e.format==1U){
++            for(std::size_t i=0;i<n;++i){
++                const auto v=static_cast<std::int16_t>(rawFloat(data+i*4U)*32768.0F);
++                put16(pcm.data()+i*2U,static_cast<std::uint16_t>(v));
++            }
++            data=pcm.data();
++        }
++        if(!writeAll(fd,data,n*bps))return false;
++        begin+=n;
++    }
++    return true;
++}
++}
++struct Pa5xPackedSampleCacheScope::State {
++    std::string directory,path;
++    PackedBank bank;
++};
++namespace {
++thread_local Pa5xPackedSampleCacheScope::State* packedScope=nullptr;
++}
++Pa5xPackedSampleCacheScope::Pa5xPackedSampleCacheScope(const std::string& directory,const std::string& root)
++    :previous_(packedScope){
++    if(directory.empty()||root.empty()||directory.front()!='/')return;
++    auto s=std::make_unique<State>();s->directory=directory;
++    s->path=directory+(directory.back()=='/'?"":"/")+"USER-"+
++        pa5xSampleContentHash(reinterpret_cast<const std::uint8_t*>(root.data()),root.size())+".svuserpcm";
++    s->bank=PackedBank::open(s->path);state_=std::move(s);packedScope=state_.get();
++}
++Pa5xPackedSampleCacheScope::~Pa5xPackedSampleCacheScope(){packedScope=previous_;}
++
++bool consolidatePa5xSampleBank(const std::vector<std::shared_ptr<sampler::SampleData>>& unpublished,
++    const std::atomic<bool>* cancel,std::string& status){
++    status.clear();if(!packedScope)return true;
++    auto& state=*packedScope;
++    try{
++        struct Item {Pa5xSampleDiskSpec spec;std::shared_ptr<sampler::SampleData> sample;};
++        std::vector<Item> items;items.reserve(unpublished.size());
++        std::map<Digest,std::size_t> unique;
++        bool allCached=true;
++        for(const auto& s:unpublished){
++            if(cancelled(cancel))return false;
++            if(!s||!s->stream)continue;
++            Pa5xSampleDiskSpec spec{s->sourceIdentity,paSampleUid(s->sourceIdentity),s->frameCount(),s->sampleRate,s->channels};
++            std::string error;if(!valid(state.directory,spec,error))throw std::runtime_error(error);
++            const auto key=digestOf(spec);const auto it=state.bank.index.find(key);
++            if(it==state.bank.index.end()||!it->second.matchesSpec(spec))allCached=false;
++            items.push_back({std::move(spec),s});unique.emplace(key,items.size()-1U);
++        }
++        if(items.empty())return true;
++        if(allCached){
++            // Every open already returned a descriptor of this mapping. No
++            // per-record file reads, copies or rewrites on a warm SET load.
++            std::size_t pcm16=0;for(const auto& pair:unique)if(state.bank.index.at(pair.first).format==1U)++pcm16;
++            status="USER PCM bank: "+std::to_string(unique.size())+" streamed samples / "+std::to_string(pcm16)+
++                " exact PCM16 / "+std::to_string(unique.size()-pcm16)+" Float32 / shared mmap / reused";
++            return true;
++        }
++        if(unique.size()>1000000U)throw std::runtime_error("Packed USER PCM index exceeds limit");
++        PackedBank next;
++        TempPackedFile temp;
++        {
++            std::string error;if(!ensureDirectory(state.directory,error))throw std::runtime_error(error);
++            if(!temp.open(state.path))throw std::runtime_error("Cannot create packed USER PCM file");
++            std::array<std::uint8_t,packedHeaderBytes> header{};
++            if(!writeAll(temp.fd,header.data(),header.size()))throw std::runtime_error("Cannot write packed USER PCM header");
++            std::vector<std::uint8_t> table(unique.size()*packedRecordBytes);
++            std::uint64_t offset=packedHeaderBytes;std::size_t record=0;
++            for(const auto& pair:unique){
++                if(cancelled(cancel))return false;
++                const auto& item=items[pair.second];const auto& spec=item.spec;
++                const auto pad=static_cast<std::size_t>((4U-offset%4U)%4U);
++                const std::array<std::uint8_t,4> zero{};
++                if(pad&&!writeAll(temp.fd,zero.data(),pad))throw std::runtime_error("Cannot align packed USER PCM");
++                offset+=pad;
++                PackedEntry e{pair.first,spec.resourceId,spec.frameCount,offset,spec.sampleRate,spec.channels,0U};
++                if(!writePackedAudio(temp.fd,item.sample->stream->rawView(),e,cancel))throw std::runtime_error("Cannot encode packed USER PCM (check storage or cancellation)");
++                const auto bytes=e.frames*e.frameBytes();
++                if(bytes>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())-offset)throw std::runtime_error("Packed USER PCM size exceeds limit");
++                offset+=bytes;
++                auto* r=table.data()+record++*packedRecordBytes;
++                std::copy(e.digest.begin(),e.digest.end(),r);put64(r+32,e.uid);put64(r+40,e.frames);put64(r+48,e.offset);
++                put32(r+56,e.rate);put16(r+60,e.channels);put16(r+62,e.format);
++            }
++            if(!writeAll(temp.fd,table.data(),table.size()))throw std::runtime_error("Cannot write packed USER PCM index");
++            std::copy(packedMagic.begin(),packedMagic.end(),header.begin());put64(header.data()+8,offset+table.size());
++            put64(header.data()+16,unique.size());put64(header.data()+24,offset);
++            const auto hash=sampler::sha256(table.data(),table.size());std::copy(hash.begin(),hash.end(),header.begin()+32);
++            if(::lseek(temp.fd,0,SEEK_SET)!=0||!writeAll(temp.fd,header.data(),header.size())||!temp.finish())
++                throw std::runtime_error("Cannot finish packed USER PCM file");
++            next=PackedBank::open(temp.path);
++            if(!next.mapping||next.index.size()!=unique.size())throw std::runtime_error("Packed USER PCM validation failed");
++        }
++        // Allocate and validate every replacement before changing even one
++        // existing sample. Cancellation leaves the old graph untouched.
++        std::vector<std::shared_ptr<const sampler::SampleStream>> replacement;replacement.reserve(items.size());
++        for(const auto& item:items){
++            if(cancelled(cancel))return false;
++            auto s=next.stream(item.spec);if(!s||!s->rawView().data)throw std::runtime_error("Packed USER PCM sample lookup failed");
++            replacement.push_back(std::move(s));
++        }
++        if(cancelled(cancel))return false;
++        if(::rename(temp.path.c_str(),state.path.c_str())!=0)throw std::runtime_error("Cannot publish packed USER PCM file");
++        temp.path.clear();
++        state.bank=std::move(next);
++        for(std::size_t i=0;i<items.size();++i)items[i].sample->stream=std::move(replacement[i]);
++        // The individual cache files are recoverable from the original SET.
++        // Remove only verified migrated records, after the new bank is ready.
++        const int parent=::open(state.directory.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
++        const bool durable=parent>=0&&::fsync(parent)==0;
++        if(parent>=0)::close(parent);
++        if(durable)for(const auto& pair:unique){
++            const auto& spec=items[pair.second].spec;const auto path=cachePath(state.directory,pair.first);
++            const int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC);if(fd<0)continue;
++            Header h{};struct stat st{};const bool ok=::fstat(fd,&st)==0&&st.st_size>=0&&
++                static_cast<std::uint64_t>(st.st_size)==kHeaderBytes+spec.frameCount*spec.channels*4U&&
++                readAll(fd,h.data(),h.size())&&matches(h,spec,pair.first);::close(fd);
++            if(ok)(void)::unlink(path.c_str());
++        }
++        std::size_t pcm16=0;for(const auto& pair:unique)if(state.bank.index.at(pair.first).format==1U)++pcm16;
++        status="USER PCM bank: "+std::to_string(unique.size())+" streamed samples / "+std::to_string(pcm16)+
++            " exact PCM16 / "+std::to_string(unique.size()-pcm16)+" Float32 / shared mmap / created";
++        return true;
++    }catch(const std::exception& e){status=std::string("USER PCM bank fallback: ")+e.what();return false;}
+ }
+ 
+ namespace {
+@@ -278,6 +499,19 @@
+     const Pa5xSampleDiskSpec& spec,std::size_t prefixFrames) {
+     Pa5xSampleDiskImport result;
+     if(!valid(directory,spec,result.error))return result;
++    if(packedScope&&packedScope->directory==directory){
++        auto stream=packedScope->bank.stream(spec);
++        if(stream){
++            const auto frames=std::min<std::uint64_t>(spec.frameCount,prefixFrames);
++            result.attackPrefix.resize(static_cast<std::size_t>(frames)*spec.channels);
++            for(std::uint64_t f=0;f<frames;++f)for(std::uint16_t ch=0;ch<spec.channels;++ch)
++                result.attackPrefix[static_cast<std::size_t>(f)*spec.channels+ch]=stream->readFrame(f,ch);
++            if(std::all_of(result.attackPrefix.begin(),result.attackPrefix.end(),[](float f){return std::isfinite(f);})){
++                result.path=packedScope->path;result.stream=std::move(stream);result.cacheHit=true;return result;
++            }
++            result.attackPrefix.clear();
++        }
++    }
+     const auto digest=digestOf(spec);result.path=cachePath(directory,digest);
+     const int fd=::open(result.path.c_str(),O_RDONLY|O_CLOEXEC);
+     if(fd<0){result.error="Decoded sample cache is unavailable";return result;}
+--- a/silveton_pro_payload/core/src/arranger/Pa5xProgramSnapshot.cpp
++++ b/silveton_pro_payload/core/src/arranger/Pa5xProgramSnapshot.cpp
+@@ -422,6 +422,12 @@
+             }
+             samples.push_back(std::move(sample));
+         }
++        // A prepared legacy snapshot can migrate without decoding the Korg
++        // PCM again. Its saved attack buffers and graph remain unchanged.
++        std::string packedStatus;
++        const bool packed=consolidatePa5xSampleBank(samples,cancel,packedStatus);
++        if(cancelled(cancel))return false;
++        if(!packed&&!packedStatus.empty())graph.warnings.push_back(packedStatus);
+         std::vector<sampler::MultisamplePtr> multisamples;multisamples.reserve(graph.multisamples.size());
+         std::set<const sampler::SampleData*> reversed;
+         for(auto& entry:graph.multisamples){
+--- a/silveton_pro_payload/CMakeLists.txt
++++ b/silveton_pro_payload/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(SilvetonArranger VERSION 0.2.46 LANGUAGES C CXX)
++project(SilvetonArranger VERSION 0.2.47 LANGUAGES C CXX)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+--- a/silveton_pro_payload/ui/src/ArrangerView.cpp
++++ b/silveton_pro_payload/ui/src/ArrangerView.cpp
+@@ -548,6 +548,24 @@
+             if(result.warnings.size()<12U&&std::find(result.warnings.begin(),result.warnings.end(),message)==result.warnings.end())result.warnings.push_back(message);
+         ++done;
+     }
++    #if defined(__ANDROID__)
++    if(!cache.unpublishedStreams.empty()){
++        if(progress)progress({total,total,"Preparing shared USER PCM bank",bank.status().rootPath});
++        std::string packedStatus;
++        const bool packed=arranger::consolidatePa5xSampleBank(cache.unpublishedStreams,cancel,packedStatus);
++        if(!packedStatus.empty()&&report)report->diagnostics.push_back({packed?arranger::KstSeverity::Info:arranger::KstSeverity::Warning,
++            packed?"USER_PCM_BANK_READY":"USER_PCM_BANK_FALLBACK",{},packedStatus});
++        if(!packed&&!packedStatus.empty())result.warnings.push_back(packedStatus);
++        // Reverse attacks need resident tail pages in the new mapping too.
++        if(packed&&!dryLayers){
++            std::unordered_set<const sampler::SampleData*> seen;
++            for(const auto& p:result.programs)if(p.sound)for(const auto& layer:p.sound->layers)
++                if(layer.multisample)for(const auto& z:layer.multisample->zones)
++                    if(z.reverse&&z.sample&&z.sample->stream&&seen.insert(z.sample.get()).second)
++                        arranger::warmPa5xReverseSampleEntry(*z.sample->stream);
++        }
++    }
++    #endif
+     if(dryLayers&&!cache.unpublishedStreams.empty()){
+         std::vector<sampler::ProgramPtr> sounds;
+         sounds.reserve(result.programs.size());
+@@ -1245,6 +1263,9 @@
+                     job->progress={1,1,"SET already loaded",job->rootPath};
+                     job->done.store(true,std::memory_order_release);return;
+                 }
++                #if defined(__ANDROID__)
++                arranger::Pa5xPackedSampleCacheScope userPcm(cacheDirectory,job->rootPath);
++                #endif
+                 {
+                     arranger::Pa5xPreparedSetSnapshot restored;
+                     if(arranger::loadPa5xPreparedSetSnapshot(job->rootPath,cacheDirectory,restored,&job->cancel,updateProgress,dryLayers,!automatic,recover)){
+--- a/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
++++ b/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
+@@ -57,7 +57,7 @@
+             const auto now=arranger::liveClockMs();
+             std::ostringstream out;
+             if(first){
+-                out<<"SILVETON ARRANGER LIVE 0.2.46 | start_unix_s="<<std::time(nullptr)
++                out<<"SILVETON ARRANGER LIVE 0.2.47 | start_unix_s="<<std::time(nullptr)
+                    <<" | times in ms from launch | MIDI notes numbered 0..127\n";
+                 first=false;
+             }
+--- /dev/null
++++ b/ANDROID-0.2.47.txt
+@@ -0,0 +1,2 @@
++SILVETON ARRANGER Android 0.2.47 (versionCode 253)
++Based on tested 0.2.46. Android USER PCM only: migrate streamed recordings to a persistent per-SET-root .svuserpcm file, using the same SharedMappedBank/BankPcmStream as the factory. Exact PCM16 when all source values are representable; otherwise Float32. Existing RAM attacks, zone metadata, KMP/PCM identity, loops, reverse, ADSR, Mono/Legato, Portamento, factory bank, audio and MIDI configuration unchanged. Original SET never modified. Legacy decoded caches can be used to migrate an existing prepared snapshot without rereading Korg PCM; after complete durable publication only the migrated validated individual cache files are retired. If conversion fails, existing streams remain usable. The temporary conversion can need extra disk space; wholly resident recordings remain resident. Warm load does not rewrite the packed bank. No full audio integrity scan on startup (index SHA-256 is validated). Hardware CPU/latency and playback remain unverified. Existing 128-voice regression issue is outside this change. No factory PCM, personal SET or private signing key in source.
+--- /dev/null
++++ b/tablet-tests/UserPackedBank247.cpp
+@@ -0,0 +1,89 @@
++#include "silveton/arranger/Pa5xSampleDiskCache.h"
++#include "silveton/arranger/PaSampleIdentity.h"
++#include "silveton/sampler/SamplerTypes.h"
++#include "silveton/sampler/SincInterpolator.h"
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <sys/stat.h>
++#include <unistd.h>
++using namespace silveton::arranger;
++using namespace silveton::sampler;
++namespace fs=std::filesystem;
++constexpr unsigned frames=8193;
++Pa5xSampleDiskSpec spec(unsigned uid,unsigned channels){
++    Pa5xSampleDiskSpec s{"Pa5xUserSampleCache2:/fixture/RAM01.PCM:hash:"+std::to_string(uid)+":0:0:0:60:48000:0:"+std::to_string(frames)+":0:0:0",uid,frames,48000,static_cast<std::uint16_t>(channels)};
++    assert(paSampleUid(s.identity)==uid);return s;
++}
++std::shared_ptr<SampleData> sample(const Pa5xSampleDiskSpec& s,const Pa5xSampleDiskImport& d){
++    assert(d);auto p=std::make_shared<SampleData>();p->sourceIdentity=s.identity;p->sampleRate=s.sampleRate;
++    p->channels=s.channels;p->totalFrames=s.frameCount;p->interleaved=d.attackPrefix;p->stream=d.stream;
++    p->loop={true,1024,7931,0};return p;
++}
++std::string bankPath(const std::string& dir){for(const auto& e:fs::directory_iterator(dir))if(e.path().extension()==".svuserpcm")return e.path().string();return {};}
++void compare(const SampleData& a,const SampleData& b){
++    assert(a.interleaved==b.interleaved&&a.channels==b.channels&&a.frameCount()==b.frameCount());
++    for(std::uint64_t f=0;f<a.frameCount();++f)for(std::uint16_t ch=0;ch<a.channels;++ch)assert(a.stream->readFrame(f,ch)==b.stream->readFrame(f,ch));
++    for(auto q:{InterpolationQuality::Studio,InterpolationQuality::LiveCubic4,InterpolationQuality::High16}){
++        SincInterpolator sinc(q);
++        for(double ratio:{0.5,1.0,2.1}){
++            StudioReadCache ac,bc;
++            for(int i=0;i<2200;++i){
++                // Traverses RAM/stream boundary, then loop seam; alternating
++                // direction in separate passes exercises reverse reads too.
++                double pos=i<1100?static_cast<double>(i)*7.17:static_cast<double>(2200-i)*7.83+500.;
++                float al,ar,bl,br;
++                sinc.readStereo(a,pos,ratio,true,al,ar,nullptr,&ac);sinc.readStereo(b,pos,ratio,true,bl,br,nullptr,&bc);
++                assert(al==bl&&ar==br);
++            }
++        }
++    }
++}
++int main(){
++    char t[]="/tmp/silveton-userbank-XXXXXX";assert(::mkdtemp(t));const std::string dir=t,root="/fixture.SET";
++    const auto m=spec(1,1),s=spec(2,2),f=spec(3,2);
++    std::vector<float> mono(frames),stereo(frames*2),fraction(frames*2);
++    for(unsigned i=0;i<frames;++i){mono[i]=static_cast<float>(static_cast<int>(i%65536)-32768)/32768.f;stereo[2*i]=mono[i];stereo[2*i+1]=-mono[i]/2;fraction[2*i]=0.1234567f;fraction[2*i+1]=-0.2345678f;}
++    // Ensure stereo is exactly PCM16 (right channel is generated separately).
++    for(unsigned i=0;i<frames;++i)stereo[2*i+1]=static_cast<float>(static_cast<int>(i)-4096)/32768.f;
++    const auto md=storePa5xSampleDiskCache(dir,m,mono.data(),frames,nullptr,64),sd=storePa5xSampleDiskCache(dir,s,stereo.data(),frames,nullptr,64),fd=storePa5xSampleDiskCache(dir,f,fraction.data(),frames,nullptr,64);
++    assert(md&&sd&&fd);auto a=sample(m,md),b=sample(s,sd),c=sample(f,fd),duplicate=sample(m,md);
++    auto oldA=*a,oldB=*b,oldC=*c;std::string status;
++    {
++        Pa5xPackedSampleCacheScope scope(dir,root);
++        std::atomic<bool> stop{true};assert(!consolidatePa5xSampleBank({a,b,c,duplicate},&stop,status));
++        assert(bankPath(dir).empty()&&fs::exists(md.path)&&a->stream==oldA.stream);
++        stop=false;assert(consolidatePa5xSampleBank({a,b,c,duplicate},&stop,status));std::puts(status.c_str());
++        assert(a->stream->rawView().format==RawPcmView::kPcm16&&b->stream->rawView().format==RawPcmView::kPcm16&&c->stream->rawView().format==RawPcmView::kFloat32);
++        assert(a->stream->rawView().data==duplicate->stream->rawView().data);
++        assert(!fs::exists(md.path)&&!fs::exists(sd.path)&&!fs::exists(fd.path));
++        compare(oldA,*a);compare(oldB,*b);compare(oldC,*c);
++        const auto path=bankPath(dir);assert(!path.empty());
++        const auto packedBytes=fs::file_size(path);assert(packedBytes==256+3*64+2*frames+2+4*frames+8*frames||packedBytes==256+3*64+2*frames+4*frames+8*frames);
++        const auto last=fs::last_write_time(path);
++        auto opened=openPa5xSampleDiskCache(dir,m,64);assert(opened&&opened.path==path&&opened.cacheHit&&opened.attackPrefix==a->interleaved);
++        assert(opened.stream->rawView().data==a->stream->rawView().data);
++        assert(consolidatePa5xSampleBank({a,b,c},nullptr,status));assert(status.find("reused")!=std::string::npos);assert(fs::last_write_time(path)==last);
++    }
++    // A fresh worker maps the existing packed bank once. It reads no legacy files.
++    const auto path=bankPath(dir);const auto time=fs::last_write_time(path);
++    {
++        Pa5xPackedSampleCacheScope scope(dir,root);auto am=openPa5xSampleDiskCache(dir,m,64),bm=openPa5xSampleDiskCache(dir,s,64),cm=openPa5xSampleDiskCache(dir,f,64);
++        auto x=sample(m,am),y=sample(s,bm),z=sample(f,cm);compare(*a,*x);compare(*b,*y);compare(*c,*z);
++        assert(consolidatePa5xSampleBank({x,y,z},nullptr,status)&&fs::last_write_time(path)==time);
++        Pa5xPackedSampleCacheScope isolated(dir,"/different.SET");assert(!openPa5xSampleDiskCache(dir,m,64));
++    }
++    // Replace the file with a corrupted index (never truncate a live mmap).
++    // New load rejects it and can regenerate from the original source.
++    const auto corrupt=path+".corrupt";fs::copy_file(path,corrupt);
++    {std::fstream file(corrupt,std::ios::in|std::ios::out|std::ios::binary);file.seekp(-1,std::ios::end);file.put(0x7f);}
++    fs::rename(corrupt,path);
++    {
++        Pa5xPackedSampleCacheScope scope(dir,root);assert(!openPa5xSampleDiskCache(dir,m,64));
++        auto repaired=storePa5xSampleDiskCache(dir,m,mono.data(),frames,nullptr,64);assert(repaired);
++        auto x=sample(m,repaired);assert(consolidatePa5xSampleBank({x},nullptr,status));compare(*a,*x);
++    }
++    fs::remove_all(dir);std::puts("PASS exact PCM16/Float32, mono/stereo, shared mappings, deduplication, forward/reverse/loop interpolation, warm reload, cancellation and corruption recovery");
++}
+--- /dev/null
++++ b/tablet-tests/UserPackedSnapshot247.cpp
+@@ -0,0 +1,30 @@
++#include "silveton/arranger/Pa5xSampleDiskCache.h"
++#include "silveton/arranger/Pa5xProgramSnapshot.h"
++#include "silveton/sampler/SamplerTypes.h"
++#include <cassert>
++#include <cstdio>
++#include <filesystem>
++#include <unistd.h>
++using namespace silveton::arranger;
++using namespace silveton::sampler;
++namespace fs=std::filesystem;
++int main(){
++ char tmp[]="/tmp/silveton-userbank-snap-XXXXXX";assert(::mkdtemp(tmp));const std::string dir=tmp,root="/snapshot.SET",snap=dir+"/legacy.programs";
++ Pa5xSampleDiskSpec spec{"Pa5xUserSampleCache2:/fixture/RAM01.PCM:hash:17:0:0:0:60:48000:0:4096:1:512:4096",17,4096,48000,1};
++ std::vector<float> audio(4096);for(std::size_t i=0;i<audio.size();++i)audio[i]=float(int(i)-2048)/32768.f;
++ auto d=storePa5xSampleDiskCache(dir,spec,audio.data(),audio.size(),nullptr,128);assert(d);
++ auto sample=std::make_shared<SampleData>();sample->sourceIdentity=spec.identity;sample->name="Bass";sample->sourcePath="/fixture/RAM01.PCM";sample->totalFrames=spec.frameCount;sample->sampleRate=spec.sampleRate;sample->channels=spec.channels;sample->rootKey=41;sample->interleaved=d.attackPrefix;sample->stream=d.stream;sample->loop={true,512,4096,0};
++ auto ms=std::make_shared<Multisample>();ms->name="User multisample";SampleZone z;z.sample=sample;z.rootKey=41;z.reverse=true;z.gainDb=-3.f;ms->zones.push_back(z);
++ auto p=std::make_shared<Program>();p->name="Original Bass";p->mono=true;p->legato=true;p->portamentoSec=0.045f;ProgramLayer l;l.multisample=ms;l.ampEnvelope.releaseSec=.42f;p->layers.push_back(l);
++ std::vector<Pa5xPreparedProgram> original{{121,64,7,p}};assert(savePa5xProgramSnapshot(snap,original,{"Original warning"}));
++ for(int run=0;run<2;++run){
++  Pa5xPackedSampleCacheScope scope(dir,root);std::vector<Pa5xPreparedProgram> restored;std::vector<std::string> warnings;
++  assert(loadPa5xProgramSnapshot(snap,dir,restored,warnings,nullptr,true));assert(restored.size()==1&&warnings.size()==1&&warnings[0]=="Original warning");
++  const auto& sound=*restored[0].sound;assert(sound.name==p->name&&sound.mono&&sound.legato&&sound.portamentoSec==p->portamentoSec&&sound.layers[0].ampEnvelope.releaseSec==l.ampEnvelope.releaseSec);
++  const auto& zone=sound.layers[0].multisample->zones[0];assert(zone.rootKey==41&&zone.reverse&&zone.gainDb==-3.f);
++  const auto& s=*zone.sample;assert(s.loop.enabled&&s.loop.startFrame==512&&s.loop.endFrame==4096&&s.interleaved==d.attackPrefix&&s.stream->rawView().format==RawPcmView::kPcm16);
++  for(std::size_t i=0;i<audio.size();++i)assert(s.stream->readFrame(i,0)==audio[i]);
++  assert(!fs::exists(d.path));
++ }
++ fs::remove_all(dir);std::puts("PASS legacy prepared snapshot migration + warm restore: PCM, reverse, loop, program address, mono/legato, portamento, release and warnings preserved");
++}

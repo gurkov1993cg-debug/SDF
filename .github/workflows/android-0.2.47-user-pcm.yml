@@ -1,0 +1,99 @@
+name: SILVETON ARRANGER Android 0.2.47
+on:
+  push:
+    branches: [android-0.2.47-user-pcm]
+    paths:
+      - 'android-0.2.47-user-pcm/**'
+      - '.github/workflows/android-0.2.47-user-pcm.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: arranger-android-0247
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reassemble exact source and run USER bank tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arranger"
+          cat android-0.2.47-user-pcm/part-* > "$RUNNER_TEMP/source.zip"
+          echo "b997177c0ae398d02f0777fdcc280070471b9f16ec8da94b24cbf2c355a25ca9  $RUNNER_TEMP/source.zip" | sha256sum -c -
+          unzip -tq "$RUNNER_TEMP/source.zip"
+          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/arranger"
+          cd "$RUNNER_TEMP/arranger"
+          echo "f2eb7be2162a6efb4ea94b2fa7dad3f4e5a9c0ec7df3e88a3da27d4e8855f0c1  $GITHUB_WORKSPACE/android-0.2.47-user-pcm/USER-PCM.patch" | sha256sum -c -
+          patch --batch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/android-0.2.47-user-pcm/USER-PCM.patch"
+          c++ -std=c++17 -O2 -Wall -Werror -I silveton_pro_payload/core/include tablet-tests/NoteOff246.cpp -o "$RUNNER_TEMP/noteoff246"
+          "$RUNNER_TEMP/noteoff246"
+          cd silveton_pro_payload
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -I core/include ../tablet-tests/UserPackedBank247.cpp core/src/arranger/Pa5xSampleDiskCache.cpp core/src/sampler/SampleStream.cpp core/src/sampler/SvBankFormat.cpp core/src/sampler/SincInterpolator.cpp -o "$RUNNER_TEMP/userbank247"
+          "$RUNNER_TEMP/userbank247"
+          cmake -S core -B "$RUNNER_TEMP/native" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSILVETON_LIVE_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/native" --target silveton_live_core --parallel 3
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -I core/include ../tablet-tests/UserPackedSnapshot247.cpp "$RUNNER_TEMP/native/libsilveton_live_core.a" -pthread -o "$RUNNER_TEMP/usersnapshot247"
+          "$RUNNER_TEMP/usersnapshot247"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install pinned Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Assemble Android ARM64 test release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/arranger/silveton_pro_payload/android"
+          gradle --no-daemon --console=plain :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+      - name: Verify APK identity, signature and page alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="$RUNNER_TEMP/arranger/silveton_pro_payload/android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='com.silveton.arranger.sets' versionCode='253' versionName='0.2.47'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          "$sdk/zipalign" -c -P 16 -v 4 "$apk"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$apk" output/SILVETON-ARRANGER-0.2.47.apk
+          cp "$RUNNER_TEMP/apk-badging.txt" output/
+          cd output
+          sha256sum SILVETON-ARRANGER-0.2.47.apk > SHA256.txt
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-ARRANGER-0.2.47-APK
+          path: output/
+          if-no-files-found: error
+      - name: Publish verified direct download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="arranger-android-0.2.47-user-pcm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" output/SILVETON-ARRANGER-0.2.47.apk output/SHA256.txt --target "$GITHUB_SHA" --title "SILVETON ARRANGER 0.2.47 Android ARM64" --notes "Android 0.2.47: persistent shared USER PCM bank; exact PCM16 when possible, Float32 otherwise; preserves SET sound controls and streaming attack prefixes. Factory bank separate. Native packed bank and prepared snapshot regression tests passed. Signed with CI test key; tablet CPU and playback not yet verified." --latest=false
+      - name: Retain compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-0.2.47-user-pcm-build-log
+          path: ${{ runner.temp }}/android-build.log
+          if-no-files-found: ignore

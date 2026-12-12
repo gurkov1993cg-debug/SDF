@@ -1,0 +1,1 @@
+SILVETON ARRANGER Android 0.2.47. Verified Android 0.2.46 source archive split for transport; USER-PCM.patch produces the 0.2.47 source. Workflow validates both SHA-256 values, runs focused native tests, builds and validates signed ARM64 APK. Factory bank, user SET and signing key excluded. Android-only development branch; SDF main and VST3 repository untouched.
