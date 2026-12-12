@@ -1,0 +1,325 @@
+--- a/silveton_pro_payload/CMakeLists.txt
++++ b/silveton_pro_payload/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ cmake_minimum_required(VERSION 3.20)
+-project(SilvetonArranger VERSION 0.2.48 LANGUAGES C CXX)
++project(SilvetonArranger VERSION 0.2.49 LANGUAGES C CXX)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+--- a/silveton_pro_payload/android/app/build.gradle.kts
++++ b/silveton_pro_payload/android/app/build.gradle.kts
+@@ -30,8 +30,8 @@
+         applicationId = "com.silveton.arranger.sets"
+         minSdk = 26
+         targetSdk = 35
+-        versionCode = 254
+-        versionName = "0.2.48"
++        versionCode = 255
++        versionName = "0.2.49"
+ 
+         externalNativeBuild {
+             cmake {
+--- a/silveton_pro_payload/android/settings.gradle.kts
++++ b/silveton_pro_payload/android/settings.gradle.kts
+@@ -14,5 +14,5 @@
+     }
+ }
+ 
+-rootProject.name = "SILVETON-ARRANGER-0.2.48"
++rootProject.name = "SILVETON-ARRANGER-0.2.49"
+ include(":app")
+--- a/silveton_pro_payload/core/CMakeLists.txt
++++ b/silveton_pro_payload/core/CMakeLists.txt
+@@ -109,6 +109,14 @@
+  target_link_libraries(silveton_personal_solo_render PRIVATE silveton_live_core)
+ endif()
+ if(SILVETON_LIVE_BUILD_TESTS)
++ add_executable(silveton_numbered_reverb_idle_tests tests/NumberedReverbIdleTests.cpp)
++ target_link_libraries(silveton_numbered_reverb_idle_tests PRIVATE silveton_live_core)
++ target_compile_options(silveton_numbered_reverb_idle_tests PRIVATE -UNDEBUG)
++ add_test(NAME silveton_numbered_reverb_idle_tests COMMAND silveton_numbered_reverb_idle_tests)
++ add_executable(silveton_keyboard_ifx_tail_tests tests/KeyboardIfxTailTests.cpp)
++ target_link_libraries(silveton_keyboard_ifx_tail_tests PRIVATE silveton_live_core)
++ target_compile_options(silveton_keyboard_ifx_tail_tests PRIVATE -UNDEBUG)
++ add_test(NAME silveton_keyboard_ifx_tail_tests COMMAND silveton_keyboard_ifx_tail_tests)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+   add_executable(silveton_render_worker_startup_tests tests/RenderWorkerStartupTests.cpp)
+   target_link_libraries(silveton_render_worker_startup_tests PRIVATE silveton_live_core)
+--- a/silveton_pro_payload/core/include/silveton/sampler/NumberedTimeFx.h
++++ b/silveton_pro_payload/core/include/silveton/sampler/NumberedTimeFx.h
+@@ -28,6 +28,10 @@
+     // algorithm families of this slot; exactly one family may use it at a time.
+     void prepare(double sampleRate, float* workspace, std::size_t samples);
+     void reset() noexcept;
++    // Read-only audio-thread observation: true only for an active reverb whose
++    // complete logical history is exactly zero and whose quiet path advances
++    // its phase/wet clocks. This is not silence of an entire rack or transport.
++    [[nodiscard]] bool reverbDormant() const noexcept;
+     // Serialized with process at a render-block boundary. No allocation,
+     // locks, I/O, or history-sized clears. Manual Hold REC/RST are transitions.
+     void configure(const NumberedFxState& state) noexcept;
+--- a/silveton_pro_payload/core/src/sampler/NumberedTimeFx.cpp
++++ b/silveton_pro_payload/core/src/sampler/NumberedTimeFx.cpp
+@@ -292,6 +292,12 @@
+     std::array<FixedTap,8> diffuseTap{};
+     double lineNorm{1};
+     bool reverbFed{false};
++    // Proof of an empty logical history, not an amplitude/tail threshold.
++    // A ring is zero only after every cell visible in its current epoch has
++    // been overwritten with exact zero. Inspect that bounded proof at a low
++    // cadence; never scan a delay buffer on the audio thread.
++    std::array<std::size_t,24> reverbZeroWrites{};
++    unsigned reverbSilenceCheck{0};
+     int lines{0},diffusers{0},erCount{0};
+     std::array<double,12> lineTime{},lineGain{},bassGain{},linePhase{};
+     std::array<double,8> diffuserTime{},diffuserGain{};
+@@ -315,9 +321,32 @@
+     void processReverb(float,float,float&,float&) noexcept;
+     void processReverse(float,float&,float&) noexcept;
+     void processHold(float,float&,float&) noexcept;
++    void pushReverb(std::size_t n,float sample) noexcept {
++        sample=finite(sample);
++        auto& r=ring[n];
++        r.push(sample);
++        auto& zero=reverbZeroWrites[n];
++        if(sample!=0.0F)zero=0;
++        else if(zero<r.size)++zero;
++    }
++    bool reverbHistoryIsZero() const noexcept {
++        for(std::size_t n=0;n<ring.size();++n)
++            if(reverbZeroWrites[n]<ring[n].valid)return false;
++        for(const auto& f:eq)if(f.z1!=0.0||f.z2!=0.0)return false;
++        for(const auto& d:damping)if(d.high.z!=0.0||d.low.z!=0.0)return false;
++        for(const auto& b:bass)if(b.z!=0.0)return false;
++        if(tone.z!=0.0||rollL.z!=0.0||rollR.z!=0.0)return false;
++        for(const auto& line:springMemory)for(const auto v:line)if(v!=0.0)return false;
++        return true;
++    }
++    void finishReverbFrame() noexcept {
++        if(++reverbSilenceCheck<1024U)return;
++        reverbSilenceCheck=0U;
++        if(reverbHistoryIsZero())reverbFed=false;
++    }
+     float allpass(std::size_t n,float x,const FixedTap& tap,double gain) noexcept {
+         const float y=static_cast<float>(tap.read(ring[n])-gain*x);
+-        ring[n].push(safe(static_cast<float>(x+gain*y)));
++        pushReverb(n,safe(static_cast<float>(x+gain*y)));
+         return y;
+     }
+     bool attach(std::size_t n,double seconds) noexcept {
+@@ -331,7 +360,7 @@
+     for(auto& r:ring)r.reset();for(auto& d:damping)d.reset();for(auto& f:eq)f.reset();
+     for(auto& b:bass)b.z=0;tone.z=rollL.z=rollR.z=0;
+     for(auto& a:springMemory)a.fill(0);
+-    reverbFed=false;
++    reverbFed=false;reverbZeroWrites={};reverbSilenceCheck=0U;
+     phase=detector=envelope=reverseGain=wetCurrent=0;
+     holdLength=holdPos=holdValid=holdAutoFrames=0;holdGrowing=false;
+     reverseWritten=reverseRead=0;recordBank=0;playBank=-1;recording=above=false;
+@@ -657,8 +686,9 @@
+ 
+ void NumberedTimeFx::Impl::processReverb(float inL,float inR,float& outL,float& outR) noexcept {
+     // Before the first nonzero input every ring and filter contains
+-    // exactly zero. Keep modulation and the outer wet ramp in time. Once
+-    // excited, always render the complete decay, even across SET changes.
++    // exactly zero. Keep modulation and the outer wet ramp in time. After
++    // excitation, keep the complete decay until all logical buffer cells and
++    // filter memories are proven exactly zero; parameter edits retain tails.
+     if(!reverbFed){
+         if(inL==0.f && inR==0.f){
+             outL=outR=0.f;
+@@ -669,16 +699,16 @@
+         reverbFed=true;
+     }
+     const float mono=eq[1].process(eq[0].process(static_cast<float>((inL+inR)*.5*trim)));
+-    ring[0].push(mono);
++    pushReverb(0U,mono);
+     const float pre=preTap.read(ring[0]);
+     const bool erOnly=index==76||index==170;
+-    ring[1].push(erOnly?pre:mono);
++    pushReverb(1U,erOnly?pre:mono);
+     float earlyL=0,earlyR=0;
+     for(int n=0;n<erCount;++n){
+         const float t=earlyTap[n].read(ring[1]);
+         earlyL+=static_cast<float>(t*erL[n]);earlyR+=static_cast<float>(t*erR[n]);
+     }
+-    if(erOnly){outL=earlyL;outR=earlyR;phase+=phaseStep;if(phase>=1)phase-=1;return;}
++    if(erOnly){outL=earlyL;outR=earlyR;phase+=phaseStep;if(phase>=1)phase-=1;finishReverbFrame();return;}
+     // Manual diagram: Thru bypasses only the pre-delay, joining before the
+     // reverb core. It is not an extra dry path around the reverberation.
+     float input=static_cast<float>(pre+mono*preThru);
+@@ -718,11 +748,12 @@
+             returned[n+1]=static_cast<float>(mixCos*b-mixSin*a);
+         }
+     }
+-    for(int n=0;n<lines;++n)ring[2+n].push(safe(static_cast<float>(input*norm+returned[n])));
++    for(int n=0;n<lines;++n)pushReverb(2U+static_cast<std::size_t>(n),safe(static_cast<float>(input*norm+returned[n])));
+     if(overb&&levels[2]>0){lateL=rollL.low(lateL);lateR=rollR.low(lateR);}
+     outL=static_cast<float>(lateL*reverbLevel+earlyL*earlyLevel);
+     outR=static_cast<float>(lateR*reverbLevel+earlyR*earlyLevel);
+     phase+=phaseStep;if(phase>=1)phase-=std::floor(phase);
++    finishReverbFrame();
+ }
+ 
+ void NumberedTimeFx::Impl::processReverse(float mono,float& outL,float& outR) noexcept {
+@@ -789,6 +820,7 @@
+     impl_->active=false;impl_->index=0;impl_->reset();
+ }
+ void NumberedTimeFx::reset() noexcept {if(impl_)impl_->reset();}
++bool NumberedTimeFx::reverbDormant() const noexcept {return impl_&&impl_->active&&isReverb(impl_->index)&&!impl_->reverbFed;}
+ void NumberedTimeFx::configure(const NumberedFxState& state) noexcept {if(impl_)impl_->configure(state);}
+ void NumberedTimeFx::process(float inL,float inR,float& outL,float& outR) noexcept {
+     inL=finite(inL);inR=finite(inR);
+--- a/silveton_pro_payload/core/src/sampler/SamplerEngine.cpp
++++ b/silveton_pro_payload/core/src/sampler/SamplerEngine.cpp
+@@ -6652,7 +6652,7 @@
+         // once before becoming eligible. An enabled decay always keeps running.
+         if (impl_->guitarBody[ui].active() || impl_->channelGates[ui].active() || impl_->upperEq[ui].any() || !(upper.evenDecayMs < 30.0F) ||
+             impl_->evenDecayApplied[ui] != 0.0F ||
+-            insertFxActive[ui]) {
++            insertFxActive[ui] || ifxLengths[ui]>0U) {
+             skipSilentMix = false; break;
+         }
+         for (std::size_t si = 0U; si < static_cast<std::size_t>(kSoundsPerUpper); ++si) {
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/KeyboardIfxTailTests.cpp
+@@ -0,0 +1,56 @@
++#include "silveton/sampler/SamplerEngine.h"
++#include "silveton/sampler/SourceEffects.h"
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#if defined(__SSE__)
++#include <xmmintrin.h>
++#endif
++using namespace silveton::sampler;
++namespace {
++void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
++ProgramPtr fixture(){
++ auto sample=std::make_shared<SampleData>();sample->sampleRate=48000;sample->channels=1;sample->rootKey=60;
++ sample->totalFrames=1200;sample->interleaved.resize(1200);
++ for(std::size_t n=0;n<1200;++n)sample->interleaved[n]=.05F*static_cast<float>(std::sin(double(n)*6.283185307179586/120));
++ sample->loop={true,0,1200,0};
++ auto map=std::make_shared<Multisample>();SampleZone zone;zone.sample=sample;zone.rootKey=60;map->zones.push_back(zone);
++ auto program=std::make_shared<Program>();ProgramLayer layer;layer.multisample=map;
++ layer.ampEnvelope={.001F,.01F,1.F,.02F};layer.filter.mode=FilterMode::Bypass;program->layers.push_back(layer);return program;
++}
++std::shared_ptr<EngineState> state(const ProgramPtr& program,bool sourceInsert){
++ auto s=std::make_shared<EngineState>();s->global.masterGainDb=0;s->global.limiterEnabled=false;
++ auto& part=s->combi.part(0);part.enabled=true;part.program=program;part.midiChannel=0;
++ part.levelDb=0;part.pan=0;part.commonProcessing=true;part.sourceVoiceInherit=false;part.voiceMode=UpperVoiceMode::Poly;
++ NumberedFxState reverb;require(initializeNumberedFx(70,reverb),"Fixture reverb unavailable");
++ if(sourceInsert){auto fx=std::make_shared<SourceEffectsState>();fx->keyboardInsertCount=1;fx->keyboardInsertParts=1;
++  fx->keyboardInserts[0].part=0;fx->keyboardInserts[0].slot=0;fx->keyboardInserts[0].settings=reverb;s->combi.sourceEffects=fx;
++ }else{auto& insert=s->combi.insertOf(0);insert.numbered=reverb;insert.wet=1;}
++ return s;
++}
++}
++int main(){try{
++#if defined(__SSE__)
++ _mm_setcsr(_mm_getcsr()|0x8040U);
++#endif
++ const auto program=fixture();SamplerEngine reference,source;
++ for(auto* engine:{&reference,&source}){engine->prepare(96000,96);engine->setRenderThreads(1);engine->setInterpolationQuality(InterpolationQuality::Studio);}
++ reference.setState(state(program,false));source.setState(state(program,true));
++ std::array<float,192> a{},b{};double referenceTail=0,sourceTail=0,maxDifference=0;unsigned nonfinite=0;
++ for(unsigned block=0;block<3000;++block){
++  if(block==10)for(auto*engine:{&reference,&source})require(engine->postNoteOn(0,60,100),"Note queue failed");
++  if(block==210)for(auto*engine:{&reference,&source})require(engine->postControlChange(0,123,0),"Stop release queue failed");
++  reference.render(a.data(),96);source.render(b.data(),96);
++  for(std::size_t n=0;n<a.size();++n){
++   if(!std::isfinite(a[n])||!std::isfinite(b[n]))++nonfinite;
++   if(block>=310){referenceTail+=double(a[n])*a[n];sourceTail+=double(b[n])*b[n];maxDifference=std::max(maxDifference,std::abs(double(a[n])-b[n]));}
++  }
++ }
++ std::cout<<"referenceTail="<<referenceTail<<" sourceTail="<<sourceTail<<" maximumTailDifference="<<maxDifference<<" finalVoices="<<source.activeVoiceCount()<<'\n';
++ require(nonfinite==0,"Nonfinite output");require(source.activeVoiceCount()==0,"Voice remained active");
++ require(referenceTail>1.e-6,"Reference tail missing");require(sourceTail>=referenceTail*.999,"Original keyboard IFX tail was skipped after its voice ended");
++ require(maxDifference<1.e-7,"Unity-routed keyboard IFX tail differs from same native insert");
++ std::cout<<"PASS original keyboard IFX tail survives zero-voice silent-mix guard\n";return 0;
++}catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
+--- /dev/null
++++ b/silveton_pro_payload/core/tests/NumberedReverbIdleTests.cpp
+@@ -0,0 +1,68 @@
++#include "silveton/sampler/NumberedTimeFx.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#if defined(__SSE__)
++#include <xmmintrin.h>
++#endif
++using namespace silveton::sampler;
++void require(bool v,const char* why){if(!v)throw std::runtime_error(why);}
++void put(NumberedFxState& s,const char* row,double v){auto*p=findNumberedFxParam(s.index,row);require(p&&numberedFxValueValid(*p,v),"Invalid fixture parameter");s.values[p->ordinal]=v;s.knownMask|=std::uint64_t{1}<<p->ordinal;require(numberedTimeFxCanRender(s),"Fixture not playable");}
++struct Case{int index;const char* name;unsigned sr;double wait;bool decoded=false;bool edits=false;bool longPre=false;bool hiddenWet=false;};
++bool run(const Case& c,const std::filesystem::path& out){
++ NumberedFxState state;require(initializeNumberedTimeFx(static_cast<std::uint16_t>(c.index),state),"Initialize failed");
++ if(c.decoded){state.origin=NumberedFxOrigin::Decoded;require(numberedTimeFxCanRender(state),"Decoded fixture unavailable");}
++ if(c.longPre)put(state,"e_1",1200);
++ const auto* descriptor=findNumberedFx(state.index);
++ const int wetRow=numberedFxPrimaryWetRow(state.index);
++ if(c.hiddenWet){require(descriptor&&wetRow>=0,"Missing wet row");put(state,descriptor->parameters[wetRow].rowId,0);}
++ std::vector<float> memory(static_cast<std::size_t>(std::ceil(c.sr*11.3))+64,0);
++ NumberedTimeFx fx;fx.prepare(c.sr,memory.data(),memory.size());fx.configure(state);require(fx.reverbDormant(),"Cold empty reverb not dormant");
++ const unsigned exciteEnd=c.sr/100,waitFrames=static_cast<unsigned>(c.wait*c.sr),restartAt=waitFrames;
++ const unsigned resetAt=restartAt+c.sr/5,end=resetAt+c.sr/5;
++ std::vector<float> audio;audio.reserve(static_cast<std::size_t>(end)*2);
++ double firstDormant=-1,lateEnergy=0,restartEnergy=0,restoredWetEnergy=0;std::uint64_t hash=1469598103934665603ULL;unsigned nonfinite=0;bool premature=false;
++ for(unsigned n=0;n<end;++n){
++  if(c.longPre&&n==2*c.sr){put(state,"d_1",0);fx.configure(state);}
++  if(c.longPre&&n==30*c.sr){put(state,"d_1",15);fx.configure(state);}
++  if(c.hiddenWet&&n==2*c.sr){put(state,descriptor->parameters[wetRow].rowId,100);fx.configure(state);}
++  if(c.edits&&n==c.sr/5){put(state,"a_1",2.3);fx.configure(state);}
++  if(c.edits&&n==c.sr/2){put(state,"b_1",120);fx.configure(state);}
++  if(n==restartAt){if(c.edits){put(state,"a_1",1.1);put(state,"b_1",3);fx.configure(state);}}
++  if(n==resetAt){fx.reset();require(fx.reverbDormant(),"Reset not dormant");fx.configure(state);}
++  bool burst=n<exciteEnd||(n>=restartAt&&n<restartAt+exciteEnd)||(n>=resetAt&&n<resetAt+exciteEnd);
++  float inL=burst?.125F*static_cast<float>(std::sin((n%exciteEnd+1)*.177)) :0.F;
++  float inR=burst?-.09F*static_cast<float>(std::cos((n%exciteEnd+1)*.141)):0.F;
++  float l{},r{};fx.process(inL,inR,l,r);
++  if(n<exciteEnd)require(!fx.reverbDormant(),"First nonzero input did not wake reverb");
++  if(n>exciteEnd&&n<restartAt&&fx.reverbDormant()&&firstDormant<0)firstDormant=double(n)/c.sr;
++  if(c.longPre&&n>exciteEnd&&n<c.sr&&fx.reverbDormant())premature=true;
++  if(c.longPre&&n>2*c.sr&&n<30*c.sr&&fx.reverbDormant())premature=true;
++  if(c.hiddenWet&&n>exciteEnd&&n<2*c.sr&&fx.reverbDormant())premature=true;
++  if(n>=c.sr&&n<2*c.sr)lateEnergy+=double(l)*l+double(r)*r;
++  if(c.hiddenWet&&n>=2*c.sr&&n<3*c.sr)restoredWetEnergy+=double(l)*l+double(r)*r;
++  if(n>=restartAt)restartEnergy+=double(l)*l+double(r)*r;
++  for(float v:{l,r}){if(!std::isfinite(v))++nonfinite;std::uint32_t bits{};std::memcpy(&bits,&v,4);for(unsigned b=0;b<4;b++){hash^=(bits>>(b*8))&255U;hash*=1099511628211ULL;}audio.push_back(v);}
++ }
++ const bool ok=firstDormant>=0&&!premature&&nonfinite==0&&restartEnergy>0&&(!c.longPre||lateEnergy>0)&&(!c.hiddenWet||restoredWetEnergy>0);
++ std::cout<<c.name<<",index="<<c.index<<",rate="<<c.sr<<",firstDormantSec="<<std::setprecision(10)<<firstDormant<<",lateEnergy="<<lateEnergy<<",restoredWetEnergy="<<restoredWetEnergy<<",restartEnergy="<<restartEnergy<<",hash="<<std::hex<<hash<<std::dec<<",frames="<<end<<",finite="<<(nonfinite==0)<<",premature="<<premature<<",idleGate="<<(ok?"PASS":"FAIL")<<'\n';
++ if(!out.empty()){std::filesystem::create_directories(out);std::ofstream f(out/(std::string(c.name)+".f32"),std::ios::binary);f.write(reinterpret_cast<const char*>(audio.data()),static_cast<std::streamsize>(audio.size()*sizeof(float)));}
++ return ok;
++}
++int main(int argc,char**argv){try{
++#if defined(__SSE__)
++_mm_setcsr(_mm_getcsr()|0x8040U);
++#endif
++ std::filesystem::path out=argc>1?argv[1]:"";bool all=true;
++ for(const auto&c:std::array<Case,10>{{{70,"hall96k",96000,35},{70,"decoded_live_edits",8000,35,true,true},{70,"wet_zero_then_on",8000,35,false,false,false,true},{71,"smooth_modulated",8000,45},{72,"wet_plate",8000,30},{73,"dry_plate",8000,25},{170,"early_reflections",8000,6},{180,"spring",8000,35},{182,"small_room",8000,30},{194,"overb_long_predelay",8000,50,false,false,true}}})all=run(c,out)&&all;
++ return all?0:1;
++}catch(const std::exception&e){std::cerr<<"ERROR "<<e.what()<<'\n';return 2;}}
+--- a/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
++++ b/silveton_pro_payload/ui/src/ArrangerLiveLog.inc
+@@ -57,7 +57,7 @@
+             const auto now=arranger::liveClockMs();
+             std::ostringstream out;
+             if(first){
+-                out<<"SILVETON ARRANGER LIVE 0.2.48 | start_unix_s="<<std::time(nullptr)
++                out<<"SILVETON ARRANGER LIVE 0.2.49 | start_unix_s="<<std::time(nullptr)
+                    <<" | times in ms from launch | MIDI notes numbered 0..127\n";
+                 first=false;
+             }

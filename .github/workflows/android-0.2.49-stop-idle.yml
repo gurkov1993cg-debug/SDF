@@ -1,0 +1,123 @@
+name: SILVETON ARRANGER Android 0.2.49 Stop Idle CPU Fix
+on:
+  push:
+    branches: [android-0.2.49-stop-idle]
+    paths:
+      - 'android-0.2.49-stop-idle/**'
+      - '.github/workflows/android-0.2.49-stop-idle.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: arranger-android-0249
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact source and run core, USER bank and Start Stop playback gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arranger"
+          cat android-0.2.47-user-pcm/part-* > "$RUNNER_TEMP/source.zip"
+          echo "b997177c0ae398d02f0777fdcc280070471b9f16ec8da94b24cbf2c355a25ca9  $RUNNER_TEMP/source.zip" | sha256sum -c -
+          unzip -tq "$RUNNER_TEMP/source.zip"
+          unzip -q "$RUNNER_TEMP/source.zip" -d "$RUNNER_TEMP/arranger"
+          cd "$RUNNER_TEMP/arranger"
+          echo "f2eb7be2162a6efb4ea94b2fa7dad3f4e5a9c0ec7df3e88a3da27d4e8855f0c1  $GITHUB_WORKSPACE/android-0.2.47-user-pcm/USER-PCM.patch" | sha256sum -c -
+          patch --batch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/android-0.2.47-user-pcm/USER-PCM.patch"
+          echo "73b7137880b5bc3d423989b7110ceaa28ae8eeafff9ffa5fb2fcfd721eaa4aca  $GITHUB_WORKSPACE/android-0.2.48-layer-dsp/SOURCE-FIX.patch" | sha256sum -c -
+          patch --batch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/android-0.2.48-layer-dsp/SOURCE-FIX.patch"
+          echo "758089404d481a338509cd03ffee6c8e8945bcea3c420350e89d3fd4e3407c74  $GITHUB_WORKSPACE/android-0.2.49-stop-idle/STOP-IDLE.patch" | sha256sum -c -
+          patch --batch --fuzz=0 -p1 < "$GITHUB_WORKSPACE/android-0.2.49-stop-idle/STOP-IDLE.patch"
+          python3 "$GITHUB_WORKSPACE/android-0.2.49-stop-idle/verify-source.py" "$RUNNER_TEMP/arranger" "$GITHUB_WORKSPACE/android-0.2.49-stop-idle/source-manifest.json"
+          c++ -std=c++17 -O2 -Wall -Werror -I silveton_pro_payload/core/include tablet-tests/NoteOff246.cpp -o "$RUNNER_TEMP/noteoff246"
+          "$RUNNER_TEMP/noteoff246"
+          cd silveton_pro_payload
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -I core/include ../tablet-tests/UserPackedBank247.cpp core/src/arranger/Pa5xSampleDiskCache.cpp core/src/sampler/SampleStream.cpp core/src/sampler/SvBankFormat.cpp core/src/sampler/SincInterpolator.cpp -o "$RUNNER_TEMP/userbank247"
+          "$RUNNER_TEMP/userbank247"
+          cmake -S core -B "$RUNNER_TEMP/native" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSILVETON_LIVE_BUILD_TESTS=ON
+          cmake --build "$RUNNER_TEMP/native" --parallel 3 --target \
+            silveton_numbered_reverb_idle_tests silveton_keyboard_ifx_tail_tests silveton_source_fx_note_tests \
+            silveton_live_core silveton_render_worker_startup_tests silveton_source_pcm_fast_path_tests silveton_dense_held_chord_capacity_tests \
+            silveton_sampler_tests silveton_layered_polyphony_tests silveton_sustain_release_pressure_tests \
+            silveton_realtime_safety_tests silveton_portamento_regression_tests silveton_style_sound_edit_precedence_tests \
+            silveton_source_oscillator_helper_tests silveton_source_oscillator_equalizer_tests \
+            silveton_source_oscillator_velocity_tests silveton_source_tempo_tests
+          ctest --test-dir "$RUNNER_TEMP/native" --output-on-failure -j 1 \
+            -R '^silveton_(numbered_reverb_idle|keyboard_ifx_tail|source_fx_note|render_worker_startup|source_pcm_fast_path|dense_held_chord_capacity|sampler|layered_polyphony|sustain_release_pressure|realtime_safety|portamento_regression|style_sound_edit_precedence|source_oscillator_helper|source_oscillator_equalizer|source_oscillator_velocity|source_tempo)_tests$'
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -I core/include ../tablet-tests/UserPackedSnapshot247.cpp "$RUNNER_TEMP/native/libsilveton_live_core.a" -pthread -o "$RUNNER_TEMP/usersnapshot247"
+          "$RUNNER_TEMP/usersnapshot247"
+          c++ -std=c++17 -O3 -DNDEBUG -Wall -Wextra -I core/include -I host/include "$GITHUB_WORKSPACE/android-0.2.49-stop-idle/validation/stop-validation/HostStopCycles.cpp" host/src/ArrangerHost.cpp "$RUNNER_TEMP/native/libsilveton_live_core.a" -pthread -o "$RUNNER_TEMP/host-stop-cycles"
+          "$RUNNER_TEMP/host-stop-cycles" "$RUNNER_TEMP/host-stop/dry" dry 2
+          "$RUNNER_TEMP/host-stop-cycles" "$RUNNER_TEMP/host-stop/source" source_master 2
+          "$RUNNER_TEMP/host-stop-cycles" "$RUNNER_TEMP/host-stop/insert" insert8 10
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+      - name: Install pinned Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Assemble Android ARM64 test release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/arranger/silveton_pro_payload/android"
+          gradle --no-daemon --console=plain :app:assembleRelease 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+      - name: Verify APK identity, signature and page alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="$RUNNER_TEMP/arranger/silveton_pro_payload/android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          "$sdk/aapt" dump badging "$apk" > "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "package: name='com.silveton.arranger.sets' versionCode='255' versionName='0.2.49'" "$RUNNER_TEMP/apk-badging.txt"
+          grep -F "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging.txt"
+          "$sdk/zipalign" -c -P 16 -v 4 "$apk"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$apk" output/SILVETON-ARRANGER-0.2.49.apk
+          cp "$RUNNER_TEMP/apk-badging.txt" output/
+          cd output
+          sha256sum SILVETON-ARRANGER-0.2.49.apk > SHA256.txt
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-ARRANGER-0.2.49-APK
+          path: output/
+          if-no-files-found: error
+      - name: Publish verified direct download
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="arranger-android-0.2.49-stop-idle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" output/SILVETON-ARRANGER-0.2.49.apk output/SHA256.txt --target "$GITHUB_SHA" --title "SILVETON ARRANGER 0.2.49 Android ARM64" --notes "Android 0.2.49: fixes persistent reverb CPU work after Style Stop by proving that all delay and filter history is exactly empty. Preserves complete tails and immediate restart; repairs original keyboard IFX tail rendering. Sixteen core gates and fourteen actual ArrangerHost Start/Stop playback cycles pass. Offline host idle cost after both style racks were used: 458 to 121 microseconds per block. Factory bank separate. Signed with CI test key; Android device XRUNs are not measured by this workflow." --latest=false
+      - name: Retain Start Stop playback evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SILVETON-ARRANGER-0.2.49-Start-Stop-Playback
+          path: ${{ runner.temp }}/host-stop/
+          if-no-files-found: ignore
+      - name: Retain compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-0.2.49-stop-idle-build-log
+          path: ${{ runner.temp }}/android-build.log
+          if-no-files-found: ignore
